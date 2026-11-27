@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css?v={{VERSION}}">
+<script src="/static/app.js?v={{VERSION}}" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="/static/icon.svg" alt="" width="22" height="22"><span>{{TITLE}}</span></div>
+  <nav class="tabs" role="tablist">
+    <button data-view="generate" class="active">Generate</button>
+    <button data-view="library">Library</button>
+    <button data-view="workflows">Workflows</button>
+  </nav>
+  <div class="status">
+    <span id="status-pill" class="pill">connecting…</span>
+    <button id="btn-interrupt" class="ghost small" title="Stop the image ComfyUI is working on">Stop current</button>
+  </div>
+</header>
+
+<main>
+  <section id="view-generate" class="view active">
+    <aside class="panel">
+      <div class="panel-head">
+        <select id="wf-select" aria-label="Workflow"></select>
+      </div>
+      <div id="wf-notes"></div>
+      <form id="wf-form" autocomplete="off"></form>
+      <div class="run-bar">
+        <label class="count">× <input id="run-count" type="number" min="1" max="50" value="1" aria-label="Number of runs"></label>
+        <button id="btn-run" class="primary">Run</button>
+      </div>
+    </aside>
+    <div class="gallery-wrap">
+      <div class="toolbar">
+        <label><input type="checkbox" id="filter-wf"> only this workflow</label>
+        <label><input type="checkbox" id="filter-star"> starred</label>
+        <span class="spacer"></span>
+        <span id="sel-info" class="muted"></span>
+        <button id="btn-compare" class="small" disabled>Compare</button>
+        <button id="btn-clear-sel" class="ghost small" hidden>Clear selection</button>
+      </div>
+      <div id="gallery" class="gallery"></div>
+      <p id="gallery-empty" class="empty" hidden>No runs yet. Pick a workflow, fill in the form and press Run.</p>
+    </div>
+  </section>
+
+  <section id="view-library" class="view">
+    <div class="lib-head">
+      <div id="lib-drop" class="drop">
+        <strong>Drop images here</strong> or <label class="link">choose files<input id="lib-file" type="file" accept="image/*" multiple hidden></label>
+        <div class="row"><label>into set <input id="lib-set" list="set-list" placeholder="e.g. person-a"></label></div>
+      </div>
+      <div class="lib-tools">
+        <div id="lib-sets" class="chips"></div>
+        <div class="row">
+          <span id="lib-sel-info" class="muted"></span>
+          <button id="lib-move" class="small" disabled>Move to set…</button>
+          <button id="lib-delete" class="small danger" disabled>Delete</button>
+        </div>
+      </div>
+    </div>
+    <div id="lib-grid" class="lib-grid"></div>
+    <p id="lib-empty" class="empty" hidden>The library is empty. Upload photos to use them as inputs (they are sent to ComfyUI only when a run uses them).</p>
+    <datalist id="set-list"></datalist>
+  </section>
+
+  <section id="view-workflows" class="view">
+    <div class="wf-head">
+      <div id="wf-drop" class="drop">
+        <strong>Drop workflows here</strong> – ComfyUI "Export (API)" JSON, or a PNG made by ComfyUI –
+        or <label class="link">choose files<input id="wf-file" type="file" accept=".json,application/json,image/png" multiple hidden></label>
+        · <button id="wf-paste" class="linkbtn">paste JSON</button>
+      </div>
+      <div class="row">
+        <button id="wf-refresh" class="small" title="Reload node types from ComfyUI (after installing custom nodes or models)">Refresh from ComfyUI</button>
+        <details class="help">
+          <summary>How inputs work</summary>
+          <p>flowbench shows a form field for every node whose title contains a marker:</p>
+          <ul>
+            <li><code>in:prompt</code> – the node's matching field (or its only value field) becomes the form field "prompt"</li>
+            <li><code>in:ref2?</code> – optional image: if left empty, the image node and what depends on it are removed</li>
+            <li><code>in:size@width</code> – pick a field explicitly when a node has several</li>
+            <li>the same name on several nodes sets them all; names containing "seed" get a random option</li>
+          </ul>
+          <p>Set markers in ComfyUI (double-click a node title) before exporting, or use <em>Edit inputs</em> here.</p>
+        </details>
+      </div>
+    </div>
+    <div id="wf-list" class="wf-list"></div>
+  </section>
+</main>
+
+<dialog id="modal"><div id="modal-body"></div></dialog>
+<div id="toasts" aria-live="polite"></div>
+<footer class="foot muted">flowbench {{VERSION}}</footer>
+</body>
+</html>

@@ -1,0 +1,722 @@
+"use strict";
+// flowbench web UI – vanilla JS, no build step.
+
+// ---------- helpers ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+// el("div", {class: "x", onclick: fn}, child, "text", ...) – never uses innerHTML, so data is always text.
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else if (k === "dataset") Object.assign(e.dataset, v);
+    else if (k === "value") e.value = v;
+    else if (k === "checked") e.checked = !!v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return e;
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: { "X-Flowbench": "1" } };
+  if (body instanceof FormData) opts.body = body;
+  else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json"; }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch { /* not json */ }
+  if (!res.ok) {
+    const err = new Error((data && data.error) || `${res.status} ${res.statusText}`);
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function toast(msg, isErr) {
+  const t = el("div", { class: "toast" + (isErr ? " err" : "") }, msg);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), isErr ? 9000 : 3500);
+}
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("flowbench." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("flowbench." + k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+function ago(iso) {
+  if (!iso) return "";
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return new Date(iso).toLocaleDateString();
+}
+function dur(run) {
+  if (!run.started || !run.finished) return "";
+  const s = (new Date(run.finished) - new Date(run.started)) / 1000;
+  return s < 60 ? s.toFixed(1) + " s" : Math.floor(s / 60) + " min " + Math.round(s % 60) + " s";
+}
+function fmtVal(v) {
+  if (typeof v === "number" && !Number.isInteger(v)) return String(+v.toFixed(4));
+  return String(v);
+}
+const gb = (b) => (b / 1073741824).toFixed(1);
+
+// ---------- state ----------
+const S = {
+  workflows: [],
+  wf: null,            // selected workflow name
+  runs: new Map(),     // id -> run
+  library: [],
+  libSet: store.get("libSet", ""),
+  libSel: new Set(),
+  sel: new Set(),      // selected run ids (compare)
+  forms: store.get("forms", {}), // workflow -> {values, random, images}
+  modalRun: null,
+};
+
+function formState(name) {
+  if (!S.forms[name]) S.forms[name] = { values: {}, random: {}, images: {} };
+  return S.forms[name];
+}
+function saveForms() { store.set("forms", S.forms); }
+
+// ---------- tabs ----------
+function showView(v) {
+  $$(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+  $$(".view").forEach((s) => s.classList.toggle("active", s.id === "view-" + v));
+  store.set("view", v);
+  if (v === "library") renderLibrary();
+  if (v === "workflows") renderWorkflowList();
+}
+$$(".tabs button").forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
+
+// ---------- status ----------
+async function refreshStatus() {
+  const pill = $("#status-pill");
+  try {
+    const st = await api("GET", "/api/status");
+    const parts = [st.connected ? "ComfyUI" : "ComfyUI (no live events)"];
+    if (st.gpu) parts.push(`VRAM ${gb(st.gpu.vram_total - st.gpu.vram_free)}/${gb(st.gpu.vram_total)} GB`);
+    if (st.queue_running !== undefined) {
+      const q = st.queue_running + st.queue_pending;
+      parts.push(q ? `${q} in queue` : "idle");
+    }
+    pill.textContent = parts.join(" · ");
+    pill.className = "pill " + (st.error ? "bad" : "ok");
+    pill.title = st.error || (st.gpu ? st.gpu.name + " · ComfyUI " + (st.comfyui_version || "") : "");
+  } catch (e) {
+    pill.textContent = "flowbench unreachable";
+    pill.className = "pill bad";
+  }
+}
+$("#btn-interrupt").addEventListener("click", async () => {
+  try { await api("POST", "/api/interrupt"); toast("Stopping the current image…"); } catch (e) { toast(e.message, true); }
+});
+
+// ---------- workflows: data ----------
+async function loadWorkflows(refresh) {
+  try {
+    S.workflows = await api(refresh ? "POST" : "GET", refresh ? "/api/workflows/refresh" : "/api/workflows");
+  } catch (e) { toast("Workflows: " + e.message, true); S.workflows = S.workflows || []; }
+  const sel = $("#wf-select");
+  sel.replaceChildren(...S.workflows.map((w) => el("option", { value: w.name }, w.name + (w.errors.length ? " ⚠" : ""))));
+  if (!S.workflows.length) sel.append(el("option", { value: "" }, "no workflows – import one under Workflows"));
+  const want = S.wf || store.get("wf", "");
+  S.wf = S.workflows.some((w) => w.name === want) ? want : (S.workflows[0] && S.workflows[0].name) || null;
+  if (S.wf) sel.value = S.wf;
+  renderForm();
+  if ($("#view-workflows").classList.contains("active")) renderWorkflowList();
+}
+$("#wf-select").addEventListener("change", (e) => { S.wf = e.target.value; store.set("wf", S.wf); renderForm(); renderGallery(); });
+const currentWf = () => S.workflows.find((w) => w.name === S.wf);
+
+// ---------- generate: form ----------
+function renderForm() {
+  const form = $("#wf-form"), notes = $("#wf-notes");
+  form.replaceChildren();
+  notes.replaceChildren();
+  const wf = currentWf();
+  $("#btn-run").disabled = !wf || wf.errors.length > 0;
+  if (!wf) return;
+  for (const e of wf.errors) notes.append(el("div", { class: "note err" }, e));
+  for (const w of wf.warnings) notes.append(el("div", { class: "note warn" }, w));
+  if (!wf.comfy_info) notes.append(el("div", { class: "note warn" }, "ComfyUI unreachable – field types are guessed"));
+  const fs = formState(wf.name);
+  const images = wf.inputs.filter((i) => i.kind === "image");
+  const others = wf.inputs.filter((i) => i.kind !== "image");
+  const firstText = others.findIndex((i) => i.kind === "textarea");
+  const texts = firstText === 0 ? others.filter((i) => i.kind === "textarea") : [];
+  const rest = others.filter((i) => !texts.includes(i));
+  texts.forEach((i) => form.append(fieldFor(wf, i, fs)));
+  if (images.length) {
+    const box = el("div", { class: "field" },
+      el("div", { class: "lbl" }, el("span", {}, images.length > 1 ? "Images" : images[0].name),
+        el("span", { class: "sub" }, "click to pick from the library, or drop a file")),
+      el("div", { class: "slots" }, images.map((i) => slotFor(wf, i, fs))));
+    form.append(box);
+  }
+  rest.forEach((i) => form.append(fieldFor(wf, i, fs)));
+}
+
+function fieldFor(wf, inp, fs) {
+  const has = Object.prototype.hasOwnProperty.call(fs.values, inp.name);
+  const val = has ? fs.values[inp.name] : inp.default;
+  const set = (v) => { fs.values[inp.name] = v; saveForms(); };
+  const reset = el("button", { type: "button", class: "reset", title: "Back to the workflow's value", hidden: !has,
+    onclick: () => { delete fs.values[inp.name]; saveForms(); renderForm(); } }, "reset");
+  const onChange = (v) => { set(v); reset.hidden = false; };
+  let control;
+  const num = (step) => el("input", { type: "number", value: val, step: step ?? inp.step ?? "any", min: inp.min, max: inp.max,
+    oninput: (e) => onChange(e.target.value === "" ? null : Number(e.target.value)) });
+  switch (inp.kind) {
+    case "textarea":
+      control = el("textarea", { rows: 4, oninput: (e) => onChange(e.target.value) });
+      control.value = val ?? "";
+      break;
+    case "int": control = num(inp.step ?? 1); break;
+    case "float": control = num(); break;
+    case "seed": {
+      const random = fs.random[inp.name] !== false;
+      const n = num(1);
+      n.disabled = random;
+      control = el("div", { class: "inline" }, n,
+        el("label", { class: "muted", title: "New random seed for every run" },
+          el("input", { type: "checkbox", checked: random, onchange: (e) => { fs.random[inp.name] = e.target.checked; n.disabled = e.target.checked; saveForms(); } }),
+          " random"));
+      break;
+    }
+    case "bool":
+      control = el("label", {}, el("input", { type: "checkbox", checked: !!val, onchange: (e) => onChange(e.target.checked) }), " on");
+      break;
+    case "select":
+      control = el("select", { onchange: (e) => onChange(e.target.value) },
+        (inp.options && inp.options.length ? inp.options : [val]).map((o) => el("option", { value: o }, o)));
+      control.value = val;
+      break;
+    default:
+      control = el("input", { type: "text", value: val ?? "", oninput: (e) => onChange(e.target.value) });
+  }
+  const sub = inp.label && inp.label !== inp.name ? inp.label : "";
+  return el("div", { class: "field" },
+    el("div", { class: "lbl" }, el("span", { title: inp.tooltip || "" }, inp.name), el("span", { class: "sub", title: sub }, sub), reset),
+    control);
+}
+
+function libItem(id) { return S.library.find((x) => x.id === id); }
+
+function slotFor(wf, inp, fs) {
+  const id = fs.images[inp.name];
+  const item = id && libItem(id);
+  const slot = el("button", { type: "button", class: "slot" + (item ? " filled" : ""), title: inp.label || inp.name,
+    onclick: () => openPicker(inp.name, (im) => { fs.images[inp.name] = im.id; saveForms(); renderForm(); }) });
+  if (item) {
+    slot.append(el("img", { src: `/files/library/${item.id}/thumb`, alt: "" }),
+      el("span", { class: "name" }, inp.name),
+      el("button", { type: "button", class: "x", title: "Remove", onclick: (e) => { e.stopPropagation(); delete fs.images[inp.name]; saveForms(); renderForm(); } }, "×"));
+  } else {
+    slot.append(el("span", {}, "+ ", inp.name, inp.optional ? el("br") : "", inp.optional ? el("small", {}, "optional") : ""));
+  }
+  slot.addEventListener("dragover", (e) => { e.preventDefault(); slot.classList.add("drag"); });
+  slot.addEventListener("dragleave", () => slot.classList.remove("drag"));
+  slot.addEventListener("drop", async (e) => {
+    e.preventDefault(); slot.classList.remove("drag");
+    const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    const added = await uploadImages(files, S.libSet);
+    if (added.length) { fs.images[inp.name] = added[0].id; saveForms(); renderForm(); }
+  });
+  return slot;
+}
+
+$("#wf-form").addEventListener("submit", (e) => e.preventDefault());
+$("#btn-run").addEventListener("click", () => {
+  const wf = currentWf();
+  if (!wf) return;
+  const fs = formState(wf.name);
+  submitRun(wf.name, fs.values, randomList(wf, fs), fs.images, Math.max(1, Math.min(50, Number($("#run-count").value) || 1)));
+});
+function randomList(wf, fs) { return wf.inputs.filter((i) => i.kind === "seed" && fs.random[i.name] !== false).map((i) => i.name); }
+
+async function submitRun(workflow, values, random, images, count) {
+  const btn = $("#btn-run");
+  btn.disabled = true;
+  try {
+    const res = await api("POST", "/api/runs", { workflow, values, random, images, count });
+    res.runs.forEach(upsertRun);
+    renderGallery();
+  } catch (e) {
+    (e.data && e.data.runs || []).forEach(upsertRun);
+    renderGallery();
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- generate: gallery ----------
+function upsertRun(r) { S.runs.set(r.id, r); }
+const imgOutputs = (r) => (r.outputs || []).filter((o) => o.kind === "image");
+
+function visibleRuns() {
+  const onlyWf = $("#filter-wf").checked, onlyStar = $("#filter-star").checked;
+  return [...S.runs.values()]
+    .filter((r) => (!onlyWf || r.workflow === S.wf) && (!onlyStar || r.starred))
+    .sort((a, b) => (a.created < b.created ? 1 : a.created > b.created ? -1 : a.id < b.id ? 1 : -1));
+}
+
+function renderGallery() {
+  const g = $("#gallery");
+  const runs = visibleRuns();
+  $("#gallery-empty").hidden = runs.length > 0;
+  const existing = new Map($$(".card", g).map((c) => [c.dataset.id, c]));
+  const frag = [];
+  for (const r of runs) {
+    let card = existing.get(r.id);
+    const sig = cardSig(r);
+    if (!card || card.dataset.sig !== sig) card = cardFor(r);
+    frag.push(card);
+  }
+  g.replaceChildren(...frag);
+  updateSelInfo();
+}
+function cardSig(r) {
+  const p = r.progress;
+  return [r.status, r.starred, S.sel.has(r.id), (r.outputs || []).length, p ? `${p.value}/${p.max}/${p.done}` : ""].join("|");
+}
+
+function progressPct(r) {
+  const p = r.progress;
+  if (!p) return r.status === "running" ? 5 : 0;
+  const nodes = p.total ? p.done / p.total : 0;
+  const step = p.max ? p.value / p.max : 0;
+  return Math.max(3, Math.min(100, p.max ? 100 * (0.1 + 0.9 * step) : 100 * nodes));
+}
+
+function cardFor(r) {
+  const outs = imgOutputs(r);
+  const img = el("div", { class: "img", onclick: () => openRun(r.id) });
+  if (outs.length) {
+    img.append(el("img", { src: `/files/runs/${r.id}/${outs[0].thumb || outs[0].file}`, alt: "", loading: "lazy" }));
+    if (outs.length > 1) img.append(el("span", { class: "more" }, "+" + (outs.length - 1)));
+  } else {
+    const label = { queued: "waiting in queue…", running: "generating…", error: "error", interrupted: "stopped", done: "no image" }[r.status] || r.status;
+    img.append(el("div", { class: "state" + (r.status === "error" ? " err" : "") }, label, r.error ? el("div", { class: "muted" }, r.error.slice(0, 140)) : ""));
+  }
+  if (r.status === "running" || r.status === "queued") {
+    const i = el("i");
+    i.style.width = progressPct(r) + "%";
+    img.append(el("div", { class: "bar" }, i));
+  }
+  const chk = el("input", { type: "checkbox", class: "chk", title: "Select for comparison", checked: S.sel.has(r.id),
+    onchange: (e) => { e.target.checked ? S.sel.add(r.id) : S.sel.delete(r.id); renderGallery(); } });
+  const star = el("button", { class: "star" + (r.starred ? " on" : ""), title: "Star", onclick: () => setStar(r, !r.starred) }, r.starred ? "★" : "☆");
+  const card = el("div", { class: "card" + (S.sel.has(r.id) ? " sel" : ""), dataset: { id: r.id } },
+    chk, img,
+    el("div", { class: "meta" }, el("span", { class: "wf", title: r.workflow }, r.workflow),
+      el("span", { class: "t", title: new Date(r.created).toLocaleString() }, dur(r) || ago(r.created)), star));
+  card.dataset.sig = cardSig(r);
+  return card;
+}
+
+async function setStar(r, on) {
+  try { upsertRun(await api("PATCH", `/api/runs/${r.id}`, { starred: on })); renderGallery(); } catch (e) { toast(e.message, true); }
+}
+
+function updateSelInfo() {
+  const n = S.sel.size;
+  $("#sel-info").textContent = n ? `${n} selected` : "";
+  $("#btn-compare").disabled = n < 2 || n > 4;
+  $("#btn-compare").title = n > 4 ? "Compare up to 4 runs" : "Select 2–4 runs with the checkboxes";
+  $("#btn-clear-sel").hidden = n === 0;
+}
+$("#filter-wf").addEventListener("change", () => { store.set("filterWf", $("#filter-wf").checked); renderGallery(); });
+$("#filter-star").addEventListener("change", renderGallery);
+$("#btn-clear-sel").addEventListener("click", () => { S.sel.clear(); renderGallery(); });
+$("#btn-compare").addEventListener("click", () => openCompare([...S.sel].map((id) => S.runs.get(id)).filter(Boolean)));
+
+async function loadRuns() {
+  try {
+    const runs = await api("GET", "/api/runs");
+    S.runs = new Map(runs.map((r) => [r.id, r]));
+    renderGallery();
+  } catch (e) { toast("Runs: " + e.message, true); }
+}
+
+// ---------- modal ----------
+const modal = $("#modal");
+function openModal(title, body, wide) {
+  const head = el("div", { class: "m-head" }, el("h2", {}, title), el("button", { class: "ghost", onclick: closeModal }, "Close"));
+  $("#modal-body").replaceChildren(head, el("div", { class: "m-body" }, body));
+  modal.style.maxWidth = wide === false ? "720px" : "";
+  if (!modal.open) modal.showModal();
+}
+function closeModal() { S.modalRun = null; modal.close(); }
+modal.addEventListener("close", () => { S.modalRun = null; });
+modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+
+// ---------- run detail ----------
+function valuesTable(r, other) {
+  const keys = new Set([...Object.keys(r.values || {}), ...Object.keys((other && other.values) || {})]);
+  const rows = [];
+  for (const [name, id] of Object.entries(r.images || {})) {
+    const im = libItem(id);
+    rows.push(el("tr", { class: other && (other.images || {})[name] !== id ? "diff" : "" }, el("td", {}, name),
+      el("td", {}, im ? el("img", { src: `/files/library/${id}/thumb`, alt: im.name, title: im.name }) : el("span", { class: "muted" }, "(deleted image)"))));
+  }
+  for (const k of keys) {
+    if ((r.images || {})[k]) continue;
+    const v = (r.values || {})[k];
+    if (v === undefined) continue;
+    const isDiff = other && JSON.stringify(v) !== JSON.stringify((other.values || {})[k]);
+    const long = typeof v === "string" && v.length > 40;
+    rows.push(el("tr", { class: isDiff ? "diff" : "" }, el("td", {}, k), el("td", { class: long ? "long" : "" }, fmtVal(v))));
+  }
+  return el("table", { class: "kv" }, rows);
+}
+
+function openRun(id) {
+  const r = S.runs.get(id);
+  if (!r) return;
+  S.modalRun = id;
+  const outs = r.outputs || [];
+  let cur = 0;
+  const big = el("div", { class: "big" });
+  const thumbs = el("div", { class: "outs" });
+  const show = (i) => {
+    cur = i;
+    const o = outs[i];
+    big.replaceChildren(!o ? el("div", { class: "muted" }, r.error || r.status)
+      : o.kind === "image" ? el("img", { src: `/files/runs/${r.id}/${o.file}`, alt: "" })
+      : o.kind === "video" ? el("video", { src: `/files/runs/${r.id}/${o.file}`, controls: true, loop: true, autoplay: true, muted: true })
+      : el("a", { href: `/files/runs/${r.id}/${o.file}?download` }, o.file));
+    $$("button", thumbs).forEach((b, j) => b.classList.toggle("active", j === i));
+  };
+  if (outs.length > 1) thumbs.append(...outs.map((o, i) => el("button", { onclick: () => show(i) }, o.thumb ? el("img", { src: `/files/runs/${r.id}/${o.thumb}`, alt: "" }) : String(i + 1))));
+  show(0);
+  const note = el("textarea", { rows: 2, placeholder: "note…" });
+  note.value = r.note || "";
+  note.addEventListener("change", async () => { try { upsertRun(await api("PATCH", `/api/runs/${r.id}`, { note: note.value })); } catch (e) { toast(e.message, true); } });
+  const wfExists = S.workflows.some((w) => w.name === r.workflow);
+  const o = () => outs[cur];
+  const info = el("div", {},
+    el("table", { class: "kv" },
+      el("tr", {}, el("td", {}, "workflow"), el("td", {}, r.workflow)),
+      el("tr", {}, el("td", {}, "status"), el("td", {}, r.status, r.error ? el("div", { class: "muted" }, r.error) : "")),
+      el("tr", {}, el("td", {}, "created"), el("td", {}, new Date(r.created).toLocaleString())),
+      dur(r) ? el("tr", {}, el("td", {}, "duration"), el("td", {}, dur(r))) : null,
+      o() && o().width ? el("tr", {}, el("td", {}, "size"), el("td", {}, `${o().width} × ${o().height}`)) : null),
+    el("h4", {}, "Inputs"), valuesTable(r),
+    note,
+    el("div", { class: "actions" },
+      el("button", { disabled: !wfExists, onclick: () => { applyRun(r); closeModal(); } }, "Use these settings"),
+      el("button", { disabled: !wfExists, onclick: () => rerun(r, false) }, "Run again"),
+      el("button", { disabled: !wfExists, onclick: () => rerun(r, true) }, "Run with new seed"),
+      el("button", { disabled: !o() || o().kind !== "image", onclick: () => outputToLibrary(r, cur) }, "Add image to library"),
+      o() ? el("a", { class: "linkbtn", href: `/files/runs/${r.id}/${o().file}?download` }, "download") : null,
+      el("a", { class: "linkbtn", href: `/files/runs/${r.id}/prompt.json` }, "prompt.json"),
+      r.status === "running" || r.status === "queued" ? el("button", { onclick: () => cancelRun(r) }, "Cancel") : null,
+      el("button", { class: "danger", onclick: () => deleteRun(r) }, "Delete")));
+  openModal(r.workflow + " · " + ago(r.created), el("div", { class: "detail" }, el("div", {}, big, thumbs), info));
+}
+
+function applyRun(r) {
+  const wf = S.workflows.find((w) => w.name === r.workflow);
+  if (!wf) return;
+  const fs = formState(wf.name);
+  for (const inp of wf.inputs) {
+    if (inp.kind === "image") {
+      if ((r.images || {})[inp.name]) fs.images[inp.name] = r.images[inp.name]; else delete fs.images[inp.name];
+    } else if (r.values && r.values[inp.name] !== undefined) {
+      fs.values[inp.name] = r.values[inp.name];
+      if (inp.kind === "seed") fs.random[inp.name] = false;
+    }
+  }
+  saveForms();
+  S.wf = wf.name;
+  $("#wf-select").value = wf.name;
+  store.set("wf", S.wf);
+  showView("generate");
+  renderForm();
+  toast("Settings loaded into the form" + (wf.inputs.some((i) => i.kind === "seed") ? " (seed fixed – tick random for new ones)" : ""));
+}
+
+function rerun(r, newSeed) {
+  const wf = S.workflows.find((w) => w.name === r.workflow);
+  if (!wf) return;
+  const random = newSeed ? wf.inputs.filter((i) => i.kind === "seed").map((i) => i.name) : [];
+  submitRun(r.workflow, r.values || {}, random, r.images || {}, 1);
+  closeModal();
+}
+
+async function outputToLibrary(r, n) {
+  try {
+    const im = await api("POST", `/api/runs/${r.id}/outputs/${n}/library`, { set: S.libSet || "generated" });
+    await loadLibrary();
+    toast(`Added to the library (set "${im.set || "none"}")`);
+  } catch (e) { toast(e.message, true); }
+}
+async function cancelRun(r) {
+  try { await api("POST", `/api/runs/${r.id}/cancel`); toast("Cancelled"); } catch (e) { toast(e.message, true); }
+}
+async function deleteRun(r) {
+  if (!confirm("Delete this run and its images?")) return;
+  try {
+    await api("DELETE", `/api/runs/${r.id}`);
+    S.runs.delete(r.id); S.sel.delete(r.id);
+    closeModal(); renderGallery();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- compare ----------
+function openCompare(runs) {
+  if (runs.length < 2) return;
+  const cols = el("div", { class: "compare" });
+  cols.style.gridTemplateColumns = `repeat(${runs.length}, minmax(0, 1fr))`;
+  runs.forEach((r, i) => {
+    const o = imgOutputs(r)[0];
+    const other = runs[i === 0 ? 1 : 0];
+    cols.append(el("div", { class: "col" },
+      o ? el("img", { src: `/files/runs/${r.id}/${o.file}`, alt: "", onclick: () => openRun(r.id) }) : el("div", { class: "muted" }, r.error || r.status),
+      el("h4", {}, r.workflow, el("span", { class: "muted" }, " · " + (dur(r) || r.status))),
+      valuesTable(r, other)));
+  });
+  openModal(`Compare ${runs.length} runs`, el("div", {}, el("p", { class: "muted" }, "Highlighted rows differ from the " + (runs.length > 2 ? "first/second" : "other") + " run."), cols));
+}
+
+// ---------- library ----------
+async function loadLibrary() {
+  try { S.library = await api("GET", "/api/library"); } catch (e) { toast("Library: " + e.message, true); }
+  const sets = [...new Set(S.library.map((i) => i.set).filter(Boolean))].sort();
+  $("#set-list").replaceChildren(...sets.map((s) => el("option", { value: s })));
+  if ($("#view-library").classList.contains("active")) renderLibrary();
+}
+
+function libFiltered(set) { return S.library.filter((i) => set === "" || (set === "\u0000" ? !i.set : i.set === set)); }
+
+function setChips(active, onPick) {
+  const sets = [...new Set(S.library.map((i) => i.set).filter(Boolean))].sort();
+  const count = (s) => libFiltered(s).length;
+  const chips = [["", `All (${S.library.length})`], ...sets.map((s) => [s, `${s} (${count(s)})`])];
+  if (S.library.some((i) => !i.set)) chips.push(["\u0000", `no set (${count("\u0000")})`]);
+  return chips.map(([v, label]) => el("button", { class: "chip" + (v === active ? " active" : ""), onclick: () => onPick(v) }, label));
+}
+
+function renderLibrary() {
+  $("#lib-sets").replaceChildren(...setChips(S.libSet, (v) => { S.libSet = v; store.set("libSet", v); renderLibrary(); }));
+  if (S.libSet && S.libSet !== "\u0000" && !$("#lib-set").value) $("#lib-set").value = S.libSet;
+  const items = libFiltered(S.libSet);
+  $("#lib-empty").hidden = S.library.length > 0;
+  for (const id of [...S.libSel]) if (!libItem(id)) S.libSel.delete(id);
+  $("#lib-grid").replaceChildren(...items.map((im) => {
+    const t = el("div", { class: "thumb" + (S.libSel.has(im.id) ? " sel" : ""), title: `${im.name} · ${im.width}×${im.height}${im.set ? " · " + im.set : ""}`,
+      onclick: () => openLightbox(im) },
+      el("img", { src: `/files/library/${im.id}/thumb`, alt: "", loading: "lazy" }),
+      el("input", { type: "checkbox", class: "chk", checked: S.libSel.has(im.id),
+        onclick: (e) => e.stopPropagation(),
+        onchange: (e) => { e.target.checked ? S.libSel.add(im.id) : S.libSel.delete(im.id); renderLibrary(); } }),
+      el("div", { class: "cap" }, im.name));
+    return t;
+  }));
+  const n = S.libSel.size;
+  $("#lib-sel-info").textContent = n ? `${n} selected` : "Tick images to move or delete them";
+  $("#lib-move").disabled = $("#lib-delete").disabled = n === 0;
+}
+
+function openLightbox(im) {
+  openModal(im.name, el("div", { class: "lightbox" },
+    el("img", { src: `/files/library/${im.id}`, alt: "" }),
+    el("p", { class: "muted" }, `${im.width} × ${im.height} · ${(im.size / 1048576).toFixed(1)} MB · set: ${im.set || "none"}${im.source ? " · from " + im.source : ""}`)));
+}
+
+async function uploadImages(files, set) {
+  if (!files.length) return [];
+  const fd = new FormData();
+  files.forEach((f) => fd.append("file", f, f.name));
+  if (set && set !== "\u0000") fd.append("set", set);
+  toast(`Uploading ${files.length} image${files.length > 1 ? "s" : ""}…`);
+  try {
+    const res = await api("POST", "/api/library", fd);
+    (res.errors || []).forEach((e) => toast(e, true));
+    await loadLibrary();
+    if (res.added && res.added.length) toast(`${res.added.length} image${res.added.length > 1 ? "s" : ""} in the library`);
+    return res.added || [];
+  } catch (e) { toast(e.message, true); return []; }
+}
+
+function dropZone(zone, onFiles) {
+  zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("drag"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
+  zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("drag"); onFiles([...e.dataTransfer.files]); });
+}
+dropZone($("#lib-drop"), (files) => uploadImages(files.filter((f) => f.type.startsWith("image/")), $("#lib-set").value.trim()));
+$("#lib-file").addEventListener("change", (e) => { uploadImages([...e.target.files], $("#lib-set").value.trim()); e.target.value = ""; });
+$("#lib-delete").addEventListener("click", async () => {
+  const ids = [...S.libSel];
+  if (!confirm(`Delete ${ids.length} image(s) from the library? Runs that used them keep their results.`)) return;
+  for (const id of ids) { try { await api("DELETE", `/api/library/${id}`); } catch (e) { toast(e.message, true); } }
+  S.libSel.clear(); await loadLibrary(); renderLibrary();
+});
+$("#lib-move").addEventListener("click", async () => {
+  const set = prompt("Move to which set? (empty = no set)", S.libSet && S.libSet !== "\u0000" ? S.libSet : "");
+  if (set === null) return;
+  for (const id of S.libSel) { try { await api("PATCH", `/api/library/${id}`, { set: set.trim() }); } catch (e) { toast(e.message, true); } }
+  S.libSel.clear(); await loadLibrary(); renderLibrary();
+});
+
+// image picker for a form slot
+function openPicker(slotName, onPick) {
+  let set = S.libSet;
+  const grid = el("div", { class: "picker-grid" });
+  const chips = el("div", { class: "chips" });
+  const render = () => {
+    chips.replaceChildren(...setChips(set, (v) => { set = v; render(); }));
+    const items = libFiltered(set);
+    grid.replaceChildren(...items.map((im) => el("button", { class: "thumb", title: im.name, onclick: () => { onPick(im); closeModal(); } },
+      el("img", { src: `/files/library/${im.id}/thumb`, alt: "", loading: "lazy" }), el("div", { class: "cap" }, im.name))));
+    if (!items.length) grid.append(el("p", { class: "muted" }, "No images here yet – upload some above."));
+  };
+  const file = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
+    onchange: async (e) => { const added = await uploadImages([...e.target.files], set); if (added.length === 1) { onPick(added[0]); closeModal(); } else render(); } });
+  const drop = el("div", { class: "drop" }, el("strong", {}, "Drop images"), " or ", el("label", { class: "link" }, "upload", file),
+    el("span", { class: "muted" }, set && set !== "\u0000" ? ` into set "${set}"` : ""));
+  dropZone(drop, async (files) => { const added = await uploadImages(files.filter((f) => f.type.startsWith("image/")), set); if (added.length === 1) { onPick(added[0]); closeModal(); } else render(); });
+  render();
+  openModal(`Pick an image for "${slotName}"`, el("div", {}, drop, el("div", { class: "row" }, chips), grid));
+}
+
+// ---------- workflows view ----------
+function renderWorkflowList() {
+  const list = $("#wf-list");
+  if (!S.workflows.length) {
+    list.replaceChildren(el("p", { class: "empty" }, "No workflows yet. Export one from ComfyUI with \"Export (API)\" and drop it above."));
+    return;
+  }
+  list.replaceChildren(...S.workflows.map((w) => el("div", { class: "wf-card" },
+    el("h3", {}, w.name),
+    el("div", { class: "muted" }, `${w.nodes} nodes · ${w.outputs.length} output${w.outputs.length === 1 ? "" : "s"} · changed ${ago(w.modified)}`),
+    el("div", { class: "ins" }, w.inputs.length ? w.inputs.map((i) => el("span", { class: "tag", title: i.targets.map((t) => `node ${t.node} ${t.class}.${t.field}`).join("\n") },
+      el("b", {}, i.name), " ", i.kind + (i.optional ? "?" : ""))) : el("span", { class: "muted" }, "no inputs yet")),
+    w.errors.map((e) => el("div", { class: "note err" }, e)),
+    w.warnings.map((e) => el("div", { class: "note warn" }, e)),
+    el("div", { class: "actions" },
+      el("button", { class: "small", onclick: () => { S.wf = w.name; store.set("wf", w.name); $("#wf-select").value = w.name; renderForm(); showView("generate"); } }, "Open"),
+      el("button", { class: "small", onclick: () => editFields(w.name) }, "Edit inputs"),
+      el("button", { class: "small", onclick: () => renameWf(w.name) }, "Rename"),
+      el("a", { class: "linkbtn", href: `/files/workflows/${encodeURIComponent(w.name)}` }, "download"),
+      el("button", { class: "small danger", onclick: () => deleteWf(w.name) }, "Delete")))));
+}
+
+async function importWorkflows(fd) {
+  try {
+    const res = await api("POST", "/api/workflows", fd);
+    (res.errors || []).forEach((e) => toast(e, true));
+    if (res.added && res.added.length) {
+      toast(`Imported ${res.added.map((a) => a.name).join(", ")}`);
+      await loadWorkflows();
+      const first = res.added[0];
+      if (!first.inputs.length && !first.errors.length) editFields(first.name);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+dropZone($("#wf-drop"), (files) => { const fd = new FormData(); files.forEach((f) => fd.append("file", f, f.name)); importWorkflows(fd); });
+$("#wf-file").addEventListener("change", (e) => { const fd = new FormData(); [...e.target.files].forEach((f) => fd.append("file", f, f.name)); importWorkflows(fd); e.target.value = ""; });
+$("#wf-paste").addEventListener("click", () => {
+  const name = el("input", { type: "text", placeholder: "name" });
+  const text = el("textarea", { rows: 14, placeholder: "{ \"3\": { \"class_type\": \"KSampler\", … } }" });
+  openModal("Paste an API-format workflow", el("div", {}, el("label", {}, "Name", name), el("div", { class: "row" }), text,
+    el("div", { class: "actions" }, el("button", { class: "primary", onclick: async () => {
+      const fd = new FormData(); fd.append("text", text.value); fd.append("name", (name.value || "pasted") + ".json");
+      closeModal(); await importWorkflows(fd);
+    } }, "Import"))), false);
+});
+$("#wf-refresh").addEventListener("click", async () => { await loadWorkflows(true); toast("Node types reloaded from ComfyUI"); });
+
+async function renameWf(name) {
+  const n = prompt("New name", name);
+  if (!n || n === name) return;
+  try {
+    const res = await api("PATCH", `/api/workflows/${encodeURIComponent(name)}`, { name: n });
+    if (S.forms[name]) { S.forms[res.name] = S.forms[name]; delete S.forms[name]; saveForms(); }
+    if (S.wf === name) { S.wf = res.name; store.set("wf", res.name); }
+    await loadWorkflows();
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteWf(name) {
+  if (!confirm(`Delete workflow "${name}"? (It is moved to .trash in the workflow folder; runs keep their results.)`)) return;
+  try { await api("DELETE", `/api/workflows/${encodeURIComponent(name)}`); await loadWorkflows(); } catch (e) { toast(e.message, true); }
+}
+
+async function editFields(name) {
+  let fields;
+  try { fields = await api("GET", `/api/workflows/${encodeURIComponent(name)}/fields`); } catch (e) { toast(e.message, true); return; }
+  const suggest = (f) => {
+    if (f.kind === "image") return "image";
+    if (f.kind === "textarea") return /neg/i.test(f.title) ? "negative" : "prompt";
+    if (f.kind === "seed") return "seed";
+    return f.field;
+  };
+  let lastNode = null;
+  const rows = fields.map((f) => {
+    const name = el("input", { type: "text", value: f.expose, placeholder: "—" });
+    const opt = el("input", { type: "checkbox", checked: f.optional, title: "Optional image: left empty, the node is removed" });
+    opt.disabled = f.kind !== "image";
+    const tr = el("tr", { class: (f.node !== lastNode ? "node-first " : "") + (f.expose ? "exposed" : "") },
+      el("td", {}, f.node !== lastNode ? el("span", {}, el("b", {}, f.title || f.class), el("div", { class: "muted" }, `#${f.node} ${f.class}`)) : ""),
+      el("td", {}, f.field), el("td", { class: "muted" }, f.kind),
+      el("td", { class: "val", title: f.value === null || f.value === undefined ? "" : String(f.value) }, f.value === null || f.value === undefined ? "" : fmtVal(f.value)),
+      el("td", {}, name, " ", el("button", { type: "button", class: "small ghost", title: "Expose with a suggested name", onclick: () => { if (!name.value) name.value = suggest(f); tr.classList.add("exposed"); } }, "+")),
+      el("td", {}, opt));
+    name.addEventListener("input", () => tr.classList.toggle("exposed", !!name.value));
+    lastNode = f.node;
+    tr._get = () => ({ node: f.node, field: f.field, expose: name.value.trim(), optional: opt.checked });
+    return tr;
+  });
+  const table = el("table", { class: "fields-table" },
+    el("tr", {}, el("th", {}, "Node"), el("th", {}, "Field"), el("th", {}, "Type"), el("th", {}, "Value"), el("th", {}, "Form name"), el("th", {}, "Opt.")), rows);
+  const save = el("button", { class: "primary", onclick: async () => {
+    try {
+      const res = await api("PUT", `/api/workflows/${encodeURIComponent(name)}/fields`, { fields: rows.map((r) => r._get()) });
+      closeModal(); await loadWorkflows();
+      toast(`Saved – ${res.inputs.length} input${res.inputs.length === 1 ? "" : "s"}`);
+    } catch (e) { toast(e.message, true); }
+  } }, "Save");
+  openModal(`Inputs of "${name}"`, el("div", {},
+    el("p", { class: "muted" }, "Give a form name to every value you want to change per run. The same name on several fields sets them all (e.g. width on two nodes). Names are stored as in:… markers in the node titles."),
+    table, el("div", { class: "actions" }, save)));
+}
+
+// ---------- live events ----------
+function connectEvents() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("run", (e) => {
+    const r = JSON.parse(e.data);
+    const prev = S.runs.get(r.id);
+    upsertRun(r);
+    renderGallery();
+    if (prev && prev.status !== r.status && (r.status === "done" || r.status === "error")) refreshStatus();
+    if (S.modalRun === r.id && prev && (prev.status !== r.status || (prev.outputs || []).length !== (r.outputs || []).length)) openRun(r.id);
+  });
+  es.addEventListener("run_deleted", (e) => { const { id } = JSON.parse(e.data); S.runs.delete(id); S.sel.delete(id); renderGallery(); });
+  es.addEventListener("queue", () => refreshStatus());
+  es.addEventListener("open", () => loadRuns());
+}
+
+// ---------- start ----------
+(async function init() {
+  $("#filter-wf").checked = store.get("filterWf", false);
+  await Promise.all([loadLibrary(), loadWorkflows(), loadRuns()]);
+  renderForm();
+  showView(store.get("view", "generate"));
+  refreshStatus();
+  setInterval(refreshStatus, 15000);
+  setInterval(() => { $$(".card", $("#gallery")).forEach((c) => { c.dataset.sig = ""; }); renderGallery(); }, 60000); // refresh "x min ago"
+  connectEvents();
+})();

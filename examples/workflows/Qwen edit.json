@@ -1,0 +1,321 @@
+{
+  "78": {
+    "inputs": {
+      "image": "example.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Image to edit in:image"
+    }
+  },
+  "472": {
+    "inputs": {
+      "strength": 1,
+      "pre_cfg": false,
+      "model": [
+        "475",
+        0
+      ]
+    },
+    "class_type": "CFGNorm",
+    "_meta": {
+      "title": "CFGNorm"
+    }
+  },
+  "473": {
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "474": {
+    "inputs": {
+      "prompt": "",
+      "clip": [
+        "492",
+        0
+      ],
+      "vae": [
+        "473",
+        0
+      ],
+      "image1": [
+        "479",
+        0
+      ]
+    },
+    "class_type": "TextEncodeQwenImageEditPlus",
+    "_meta": {
+      "title": "TextEncodeQwenImageEditPlus"
+    }
+  },
+  "475": {
+    "inputs": {
+      "shift": 3,
+      "sampling": "flow",
+      "model": [
+        "485",
+        0
+      ]
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "Model sampling in:shift"
+    }
+  },
+  "476": {
+    "inputs": {
+      "prompt": "Replace the cat with a dalmatian, keeping the environment and scene consistent",
+      "clip": [
+        "492",
+        0
+      ],
+      "vae": [
+        "473",
+        0
+      ],
+      "image1": [
+        "479",
+        0
+      ]
+    },
+    "class_type": "TextEncodeQwenImageEditPlus",
+    "_meta": {
+      "title": "Edit instruction in:prompt"
+    }
+  },
+  "477": {
+    "inputs": {
+      "pixels": [
+        "479",
+        0
+      ],
+      "vae": [
+        "473",
+        0
+      ]
+    },
+    "class_type": "VAEEncode",
+    "_meta": {
+      "title": "VAE Encode"
+    }
+  },
+  "478": {
+    "inputs": {
+      "samples": [
+        "480",
+        0
+      ],
+      "vae": [
+        "473",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "479": {
+    "inputs": {
+      "image": [
+        "78",
+        0
+      ]
+    },
+    "class_type": "FluxKontextImageScale",
+    "_meta": {
+      "title": "FluxKontextImageScale"
+    }
+  },
+  "480": {
+    "inputs": {
+      "seed": 916764400155989,
+      "steps": [
+        "486",
+        0
+      ],
+      "cfg": [
+        "487",
+        0
+      ],
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "472",
+        0
+      ],
+      "positive": [
+        "476",
+        0
+      ],
+      "negative": [
+        "474",
+        0
+      ],
+      "latent_image": [
+        "477",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler in:seed"
+    }
+  },
+  "481": {
+    "inputs": {
+      "value": 4
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Steps with Lightning in:steps_lightning"
+    }
+  },
+  "482": {
+    "inputs": {
+      "value": 1
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "CFG with Lightning in:cfg_lightning"
+    }
+  },
+  "483": {
+    "inputs": {
+      "value": 20
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Steps without Lightning in:steps_full"
+    }
+  },
+  "484": {
+    "inputs": {
+      "value": 4
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "CFG without Lightning in:cfg_full"
+    }
+  },
+  "485": {
+    "inputs": {
+      "switch": [
+        "488",
+        0
+      ],
+      "on_false": [
+        "491",
+        0
+      ],
+      "on_true": [
+        "490",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (Model)"
+    }
+  },
+  "486": {
+    "inputs": {
+      "switch": [
+        "488",
+        0
+      ],
+      "on_false": [
+        "483",
+        0
+      ],
+      "on_true": [
+        "481",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (Steps)"
+    }
+  },
+  "487": {
+    "inputs": {
+      "switch": [
+        "488",
+        0
+      ],
+      "on_false": [
+        "484",
+        0
+      ],
+      "on_true": [
+        "482",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (CFG)"
+    }
+  },
+  "488": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Lightning LoRA (4 steps) in:lightning"
+    }
+  },
+  "490": {
+    "inputs": {
+      "lora_name": "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
+      "strength_model": 1,
+      "model": [
+        "491",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Load LoRA"
+    }
+  },
+  "491": {
+    "inputs": {
+      "unet_name": "qwen-image-edit-2511-Q4_K_M.gguf"
+    },
+    "class_type": "UnetLoaderGGUF",
+    "_meta": {
+      "title": "Unet Loader (GGUF)"
+    }
+  },
+  "492": {
+    "inputs": {
+      "clip_name": "qwen2.5-vl-7b-instruct-q4_k_m.gguf",
+      "type": "qwen_image"
+    },
+    "class_type": "CLIPLoaderGGUF",
+    "_meta": {
+      "title": "CLIPLoader (GGUF)"
+    }
+  },
+  "493": {
+    "inputs": {
+      "filename_prefix": "flowbench/qwen-edit",
+      "images": [
+        "478",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image"
+    }
+  }
+}

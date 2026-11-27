@@ -1,0 +1,136 @@
+// Command flowbench is a small web UI for running and comparing many ComfyUI workflows.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/yniverz/flowbench/internal/comfy"
+	"github.com/yniverz/flowbench/internal/server"
+	"github.com/yniverz/flowbench/internal/store"
+)
+
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `flowbench - a workbench for ComfyUI workflows
+
+Usage:
+  flowbench              run the server (configured via FLOWBENCH_* environment variables)
+  flowbench healthcheck  exit 0 if the running instance answers
+  flowbench version      print the version
+
+Environment:
+  FLOWBENCH_COMFYUI_URL  ComfyUI base URL (default http://127.0.0.1:8188)
+  FLOWBENCH_LISTEN       listen address (default :8080)
+  FLOWBENCH_DATA         data directory: library, runs, workflows (default /data)
+  FLOWBENCH_WORKFLOWS    workflow directory (default $FLOWBENCH_DATA/workflows)
+  FLOWBENCH_TITLE        page title (default flowbench)
+  FLOWBENCH_PROXY_KEY    if set, requests must carry it in the X-Flowbench-Key header
+
+See https://github.com/yniverz/flowbench`
+
+func env(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "-version", "--version":
+			fmt.Println(version)
+			return
+		case "healthcheck":
+			os.Exit(healthcheck())
+		case "help", "-h", "--help":
+			fmt.Println(usage)
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s\n", os.Args[1], usage)
+			os.Exit(2)
+		}
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "flowbench:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	c, err := comfy.New(env("FLOWBENCH_COMFYUI_URL", "http://127.0.0.1:8188"))
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(env("FLOWBENCH_DATA", "/data"), os.Getenv("FLOWBENCH_WORKFLOWS"))
+	if err != nil {
+		return err
+	}
+	srv := server.New(server.Config{
+		Title:    env("FLOWBENCH_TITLE", "flowbench"),
+		ProxyKey: os.Getenv("FLOWBENCH_PROXY_KEY"),
+		Version:  version,
+	}, c, st)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	srv.Start(ctx)
+
+	addr := env("FLOWBENCH_LISTEN", ":8080")
+	hs := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	slog.Info("flowbench listening", "addr", addr, "version", version, "comfyui", env("FLOWBENCH_COMFYUI_URL", "http://127.0.0.1:8188"))
+	errc := make(chan error, 1)
+	go func() { errc <- hs.Serve(ln) }()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(shutdown) // SSE streams end with the context below
+	}
+	return nil
+}
+
+func healthcheck() int {
+	addr := env("FLOWBENCH_LISTEN", ":8080")
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	cl := &http.Client{Timeout: 4 * time.Second}
+	resp, err := cl.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return 1
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}

@@ -1,0 +1,16 @@
+services:
+  flowbench:
+    image: ghcr.io/yniverz/flowbench:0.1
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      FLOWBENCH_COMFYUI_URL: http://comfyui:8188
+      FLOWBENCH_TITLE: flowbench
+      # optional: only accept requests carrying this header (set it in your reverse proxy)
+      # FLOWBENCH_PROXY_KEY: change-me
+    volumes:
+      - data:/data
+
+volumes:
+  data:

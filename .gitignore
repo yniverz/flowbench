@@ -1,0 +1,7 @@
+/flowbench
+/data/
+/dist/
+*.test
+*.out
+.DS_Store
+.env
