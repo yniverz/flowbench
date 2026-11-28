@@ -42,11 +42,13 @@
   };
 
   // flowbench: colour + brightness from the theme tokens, re-read when the system theme changes
-  let gain = 1;
+  // --dot-base scales only the resting dots (light mode needs more, dark dots on white read fainter)
+  let gain = 1, baseGain = 1;
   const readTheme = () => {
     const cs = getComputedStyle(document.documentElement);
     C.rgb = (cs.getPropertyValue('--dot-rgb') || C.rgb).trim() || C.rgb;
     gain = parseFloat(cs.getPropertyValue('--dot-gain')) || 1;
+    baseGain = parseFloat(cs.getPropertyValue('--dot-base')) || 1;
   };
   readTheme();
 
@@ -110,7 +112,7 @@
         const x = ox + i*C.gap, y = oy + j*C.gap;
         // vignette: dots fade toward the edges
         const vig = 1 - Math.pow(Math.hypot(x-cx, y-cy)/maxD, 1.6) * 0.85;
-        let a = C.baseAlpha * vig, r = C.base;
+        let a = C.baseAlpha * baseGain * vig, r = C.base;
         const idx = i * rows + j;
         if (!reduce){
           // stroke: the lagging hand nudges the noise's momentum, not its position directly

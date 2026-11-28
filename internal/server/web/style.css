@@ -23,6 +23,7 @@
   /* read by bg.js */
   --dot-rgb: 235,236,240;
   --dot-gain: 1;
+  --dot-base: 1;
   --r-card: 16px; --r: 10px;
   --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
@@ -51,6 +52,7 @@
     --scrim: rgba(245,245,246,.6);
     --dot-rgb: 18,19,22;
     --dot-gain: .85;
+    --dot-base: 2.4;   /* resting dots only: dark dots on near-white need more to be visible */
     color-scheme: light;
   }
 }
@@ -132,6 +134,10 @@ label { cursor: pointer; }
 .tabs button { border: 0; background: transparent; padding: 5px 12px; border-radius: 7px; color: var(--muted); font-size: 13px; }
 .tabs button:hover:not(:disabled) { background: var(--fill-hi); border: 0; color: var(--text); }
 .tabs button.active { background: var(--fill-hi); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-hi); }
+@media (prefers-color-scheme: light) {
+  .tabs { background: rgba(0,0,0,.055); border-color: transparent; }
+  .tabs button.active, .tabs button.active:hover:not(:disabled) { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+}
 .status { margin-left: auto; display: flex; gap: 12px; align-items: center; }
 /* status line: green pulsing dot + mono caps, as on the login page */
 .pill { display: flex; align-items: center; gap: 8px; color: var(--faint); font: 11px/1 var(--mono); letter-spacing: .04em;

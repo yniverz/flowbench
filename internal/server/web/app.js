@@ -790,6 +790,7 @@ function connectEvents() {
 // ---------- start ----------
 (async function init() {
   $("#filter-wf").checked = store.get("filterWf", false);
+  showView(store.get("view", "generate")); // right away, so the remembered tab doesn't flash in late
   await Promise.all([loadLibrary(), loadWorkflows(), loadRuns()]);
   renderForm();
   showView(store.get("view", "generate"));
