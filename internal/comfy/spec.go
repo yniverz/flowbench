@@ -48,12 +48,55 @@ func (n *NodeInfo) Field(name string) Spec {
 }
 
 // IsOptional reports whether the named input may be left unconnected. Unknown inputs count as required.
+// A slot of a growing input group ("images.image_2" of a COMFY_AUTOGROW input "images") is optional when the
+// group needs fewer entries than the slot's position.
 func (n *NodeInfo) IsOptional(name string) bool {
 	if n == nil {
 		return false
 	}
-	_, ok := n.Input.Optional[name]
-	return ok
+	if _, ok := n.Input.Optional[name]; ok {
+		return true
+	}
+	group, slot, ok := strings.Cut(name, ".")
+	if !ok {
+		return false
+	}
+	raw, inRequired := n.Input.Required[group]
+	if !inRequired {
+		if raw, ok = n.Input.Optional[group]; !ok {
+			return false
+		}
+	}
+	return autogrowSlotOptional(raw, slot)
+}
+
+// autogrowSlotOptional checks a slot against an autogrow spec like
+// ["COMFY_AUTOGROW_V3", {"template": {"names": ["image_1", ...], "min": 0}}].
+func autogrowSlotOptional(raw json.RawMessage, slot string) bool {
+	var parts []json.RawMessage
+	if json.Unmarshal(raw, &parts) != nil || len(parts) < 2 {
+		return false
+	}
+	var typ string
+	if json.Unmarshal(parts[0], &typ) != nil || !strings.HasPrefix(typ, "COMFY_AUTOGROW") {
+		return false
+	}
+	var opts struct {
+		Template struct {
+			Names []string `json:"names"`
+			Min   int      `json:"min"`
+		} `json:"template"`
+	}
+	if json.Unmarshal(parts[1], &opts) != nil {
+		return false
+	}
+	for i, n := range opts.Template.Names {
+		if n == slot {
+			return i >= opts.Template.Min
+		}
+	}
+	// Prefix-style templates have no name list; without one only a zero minimum makes every slot optional.
+	return len(opts.Template.Names) == 0 && opts.Template.Min == 0
 }
 
 func parseSpec(raw json.RawMessage) Spec {

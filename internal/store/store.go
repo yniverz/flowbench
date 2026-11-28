@@ -44,9 +44,13 @@ func ValidWorkflowName(name string) bool {
 	return wfNameRe.MatchString(name) && !strings.Contains(name, "..")
 }
 
-// CleanWorkflowName turns a file name into a workflow name.
+// CleanWorkflowName turns a file name into a workflow name. Only a .json or .png extension is removed, so a name
+// like "Model 2.1 edit" keeps its dot.
 func CleanWorkflowName(name string) string {
-	name = strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
+	name = filepath.Base(name)
+	if ext := filepath.Ext(name); strings.EqualFold(ext, ".json") || strings.EqualFold(ext, ".png") {
+		name = name[:len(name)-len(ext)]
+	}
 	var b strings.Builder
 	for _, r := range name {
 		switch {

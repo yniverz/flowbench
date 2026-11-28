@@ -149,3 +149,42 @@ func TestParseRejectsEditorFormat(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+// Growing input groups (COMFY_AUTOGROW) are addressed as "group.slot" in API workflows and are not listed one by one
+// in /object_info; an empty optional reference must only drop its link, not the encoder.
+func TestBuildPrunesAutogrowSlot(t *testing.T) {
+	const graph = `{
+	  "1": {"class_type": "LoadImage", "inputs": {"image": "a.png"}, "_meta": {"title": "in:image"}},
+	  "2": {"class_type": "LoadImage", "inputs": {"image": "b.png"}, "_meta": {"title": "in:ref2?"}},
+	  "3": {"class_type": "GrowEncode", "inputs": {"prompt": "x", "images.image_1": ["1", 0], "images.image_2": ["2", 0]}},
+	  "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "x"}}
+	}`
+	raw := `{
+	 "LoadImage": {"input": {"required": {"image": [["a.png", "b.png"], {"image_upload": true}]}}, "output": ["IMAGE"]},
+	 "GrowEncode": {"input": {"required": {"prompt": ["STRING"], "images": ["COMFY_AUTOGROW_V3",
+	   {"template": {"input": {"required": {"image": ["IMAGE", {}]}}, "names": ["image_1", "image_2", "image_3"], "min": 1}}]}}},
+	 "SaveImage": {"input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING"]}}, "output_node": true}
+	}`
+	var info map[string]*comfy.NodeInfo
+	if err := json.Unmarshal([]byte(raw), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info["GrowEncode"].IsOptional("images.image_1") || !info["GrowEncode"].IsOptional("images.image_2") {
+		t.Fatal("slot below min must be required, slot above min optional")
+	}
+	g, _ := Parse([]byte(graph))
+	w := Analyze("t", g, info)
+	out, _, err := w.Build(nil, nil, map[string]string{"image": "flowbench/x.png"}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["3"]; !ok {
+		t.Fatal("encoder must stay")
+	}
+	if _, ok := Inputs(out["3"])["images.image_2"]; ok {
+		t.Error("link of the empty slot should be dropped")
+	}
+	if _, ok := out["4"]; !ok {
+		t.Error("output must stay")
+	}
+}
