@@ -456,7 +456,8 @@ function openRun(id) {
       el("button", { disabled: !wfExists, onclick: () => { applyRun(r); closeModal(); } }, "Use these settings"),
       el("button", { disabled: !wfExists, onclick: () => rerun(r, false) }, "Run again"),
       el("button", { disabled: !wfExists, onclick: () => rerun(r, true) }, "Run with new seed"),
-      el("button", { disabled: !o() || o().kind !== "image", onclick: () => outputToLibrary(r, cur) }, "Add image to library"),
+      el("button", { disabled: !o() || o().kind !== "image", onclick: () => useAsInput(r, cur) }, "Use as input…"),
+      el("button", { disabled: !o() || o().kind !== "image", onclick: () => outputToLibrary(r, cur) }, "Add to library"),
       o() ? el("a", { class: "linkbtn", href: `/files/runs/${r.id}/${o().file}?download` }, "download") : null,
       el("a", { class: "linkbtn", href: `/files/runs/${r.id}/prompt.json` }, "prompt.json"),
       r.status === "running" || r.status === "queued" ? el("button", { onclick: () => cancelRun(r) }, "Cancel") : null,
@@ -493,12 +494,52 @@ function rerun(r, newSeed) {
   closeModal();
 }
 
+const targetSet = () => (S.libSet && S.libSet !== "\u0000" ? S.libSet : "generated");
+
 async function outputToLibrary(r, n) {
   try {
-    const im = await api("POST", `/api/runs/${r.id}/outputs/${n}/library`, { set: S.libSet || "generated" });
+    const im = await api("POST", `/api/runs/${r.id}/outputs/${n}/library`, { set: targetSet() });
     await loadLibrary();
     toast(`Added to the library (set "${im.set || "none"}")`);
-  } catch (e) { toast(e.message, true); }
+    return im;
+  } catch (e) { toast(e.message, true); return null; }
+}
+
+// useAsInput lets the user send an output image into an image input of any workflow (e.g. an upscaler).
+function useAsInput(r, n) {
+  const choices = [];
+  for (const w of S.workflows) {
+    if (w.errors.length) continue;
+    for (const i of w.inputs.filter((x) => x.kind === "image")) choices.push({ wf: w, inp: i });
+  }
+  if (!choices.length) { toast("No workflow has an image input", true); return; }
+  const o = (r.outputs || [])[n];
+  const pick = async (c) => {
+    const im = await outputToLibrary(r, n);
+    if (!im) return;
+    const fs = formState(c.wf.name);
+    fs.images[c.inp.name] = im.id;
+    saveForms();
+    S.wf = c.wf.name;
+    store.set("wf", S.wf);
+    $("#wf-select").value = S.wf;
+    closeModal();
+    showView("generate");
+    renderForm();
+    toast(`Image set as "${c.inp.name}" of ${c.wf.name} – press Run`);
+  };
+  const byWf = new Map();
+  for (const c of choices) {
+    if (!byWf.has(c.wf.name)) byWf.set(c.wf.name, []);
+    byWf.get(c.wf.name).push(c);
+  }
+  openModal("Use this image as input", el("div", {},
+    o && o.thumb ? el("img", { class: "use-thumb", src: `/files/runs/${r.id}/${o.thumb}`, alt: "" }) : null,
+    el("p", { class: "muted" }, "Pick the workflow and the image field. The image is added to the library (set \"" + targetSet() + "\") and the form opens."),
+    [...byWf.entries()].map(([name, cs]) => el("div", { class: "use-row" },
+      el("strong", {}, name),
+      el("div", { class: "actions" }, cs.map((c) => el("button", { class: cs.length === 1 ? "primary" : "", onclick: () => pick(c) },
+        c.inp.name + (c.inp.optional ? " (optional)" : ""))))))), false);
 }
 async function cancelRun(r) {
   try { await api("POST", `/api/runs/${r.id}/cancel`); toast("Cancelled"); } catch (e) { toast(e.message, true); }
