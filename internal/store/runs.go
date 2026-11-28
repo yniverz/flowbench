@@ -47,18 +47,25 @@ type Run struct {
 	Outputs  []Output          `json:"outputs"`
 	Note     string            `json:"note,omitempty"`
 	Starred  bool              `json:"starred,omitempty"`
+	Timings  map[string]int64  `json:"timings,omitempty"` // node id -> ms it ran (for time estimates)
 
 	// live progress, not stored
 	Progress *Progress `json:"progress,omitempty"`
 }
 
-// Progress of the running node.
+// Progress of a running prompt.
 type Progress struct {
-	Value int    `json:"value"`
-	Max   int    `json:"max"`
-	Node  string `json:"node"`
-	Done  int    `json:"done"`  // nodes finished
-	Total int    `json:"total"` // nodes to run
+	Node    string  `json:"node"`
+	Label   string  `json:"label"` // title or type of the running node
+	Value   int     `json:"value"` // step of the running node
+	Max     int     `json:"max"`
+	Done    int     `json:"done"`     // nodes finished
+	Total   int     `json:"total"`    // nodes in the prompt
+	StepETA float64 `json:"step_eta"` // seconds left in the running node's steps, -1 = unknown
+	ETA     float64 `json:"eta"`      // seconds left overall, -1 = unknown
+	Percent float64 `json:"percent"`  // overall estimate 0–100, -1 = unknown
+	Basis   string  `json:"basis"`    // "history" (earlier runs), "steps" (current node only) or ""
+	At      int64   `json:"at"`       // unix ms the estimate was made
 }
 
 // Active reports whether the run may still change.

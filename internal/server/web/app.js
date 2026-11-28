@@ -286,18 +286,54 @@ function renderGallery() {
   }
   g.replaceChildren(...frag);
   updateSelInfo();
+  tick();
 }
 function cardSig(r) {
-  const p = r.progress;
-  return [r.status, r.starred, S.sel.has(r.id), (r.outputs || []).length, p ? `${p.value}/${p.max}/${p.done}` : ""].join("|");
+  return [r.status, r.starred, S.sel.has(r.id), (r.outputs || []).length, r.error || ""].join("|");
 }
 
-function progressPct(r) {
+function fmtSecs(s) {
+  s = Math.round(s);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+// progressInfo returns the bar width (only ever grows) and the text lines for a queued/running run.
+const peak = new Map();
+function progressInfo(r) {
+  if (r.status === "queued") {
+    const ahead = [...S.runs.values()].filter((x) => x.status === "running" || (x.status === "queued" && x.created < r.created)).length;
+    return { pct: 0, lines: ["Waiting in queue", ahead ? `${ahead} ahead` : "up next"] };
+  }
   const p = r.progress;
-  if (!p) return r.status === "running" ? 5 : 0;
-  const nodes = p.total ? p.done / p.total : 0;
-  const step = p.max ? p.value / p.max : 0;
-  return Math.max(3, Math.min(100, p.max ? 100 * (0.1 + 0.9 * step) : 100 * nodes));
+  const elapsed = r.started ? Math.max(0, (Date.now() - new Date(r.started)) / 1000) : 0;
+  if (!p) return { pct: 1, lines: ["Starting…", elapsed ? fmtSecs(elapsed) + " elapsed" : ""] };
+  const since = Math.max(0, (Date.now() - p.at) / 1000);
+  let pct, left = null, leftNote = "";
+  if (p.basis === "history" && p.eta >= 0) {
+    left = Math.max(0, p.eta - since);
+    pct = elapsed + left > 0 ? (100 * elapsed) / (elapsed + left) : 0;
+  } else {
+    pct = p.total ? (100 * (Math.max(0, p.done) + (p.max ? p.value / p.max : 0))) / p.total : 0;
+    if (p.step_eta >= 0) { left = Math.max(0, p.step_eta - since); leftNote = " in this step"; }
+  }
+  pct = Math.max(pct, peak.get(r.id) || 0, 1);
+  peak.set(r.id, pct);
+  const stage = (p.label || "Working") + (p.max ? ` · step ${p.value}/${p.max}` : "");
+  let leftText;
+  if (left !== null) leftText = left < 1 ? (leftNote ? "finishing this step" : "almost done") : `~${fmtSecs(left)} left${leftNote}`;
+  else leftText = p.basis === "" ? "time left known after the first finished run" : "";
+  return { pct: Math.min(100, pct), lines: [stage, `node ${Math.min(p.done + 1, p.total)} of ${p.total} · ${fmtSecs(elapsed)}`, leftText] };
+}
+
+// tick refreshes every live progress display without rebuilding cards.
+function tick() {
+  $$("[data-live]").forEach((n) => {
+    const r = S.runs.get(n.dataset.live);
+    if (!r || !(r.status === "running" || r.status === "queued")) return;
+    const info = progressInfo(r);
+    if (n.tagName === "I") n.style.width = info.pct + "%";
+    else n.replaceChildren(...info.lines.filter(Boolean).map((l, i) => el("div", { class: i === 0 ? "stage" : "" }, l)));
+  });
 }
 
 function cardFor(r) {
@@ -306,14 +342,14 @@ function cardFor(r) {
   if (outs.length) {
     img.append(el("img", { src: `/files/runs/${r.id}/${outs[0].thumb || outs[0].file}`, alt: "", loading: "lazy" }));
     if (outs.length > 1) img.append(el("span", { class: "more" }, "+" + (outs.length - 1)));
+  } else if (r.status === "running" || r.status === "queued") {
+    img.append(el("div", { class: "state live", dataset: { live: r.id } }));
   } else {
-    const label = { queued: "waiting in queue…", running: "generating…", error: "error", interrupted: "stopped", done: "no image" }[r.status] || r.status;
+    const label = { error: "error", interrupted: "stopped", done: "no image" }[r.status] || r.status;
     img.append(el("div", { class: "state" + (r.status === "error" ? " err" : "") }, label, r.error ? el("div", { class: "muted" }, r.error.slice(0, 140)) : ""));
   }
   if (r.status === "running" || r.status === "queued") {
-    const i = el("i");
-    i.style.width = progressPct(r) + "%";
-    img.append(el("div", { class: "bar" }, i));
+    img.append(el("div", { class: "bar" }, el("i", { dataset: { live: r.id } })));
   }
   const chk = el("input", { type: "checkbox", class: "chk", title: "Select for comparison", checked: S.sel.has(r.id),
     onchange: (e) => { e.target.checked ? S.sel.add(r.id) : S.sel.delete(r.id); renderGallery(); } });
@@ -409,7 +445,8 @@ function openRun(id) {
   const info = el("div", {},
     el("table", { class: "kv" },
       el("tr", {}, el("td", {}, "workflow"), el("td", {}, r.workflow)),
-      el("tr", {}, el("td", {}, "status"), el("td", {}, r.status, r.error ? el("div", { class: "muted" }, r.error) : "")),
+      el("tr", {}, el("td", {}, "status"), el("td", {}, r.status, r.error ? el("div", { class: "muted" }, r.error) : "",
+        r.status === "running" || r.status === "queued" ? el("div", { class: "live muted", dataset: { live: r.id } }) : "")),
       el("tr", {}, el("td", {}, "created"), el("td", {}, new Date(r.created).toLocaleString())),
       dur(r) ? el("tr", {}, el("td", {}, "duration"), el("td", {}, dur(r))) : null,
       o() && o().width ? el("tr", {}, el("td", {}, "size"), el("td", {}, `${o().width} × ${o().height}`)) : null),
@@ -717,6 +754,7 @@ function connectEvents() {
   showView(store.get("view", "generate"));
   refreshStatus();
   setInterval(refreshStatus, 15000);
+  setInterval(tick, 1000);
   setInterval(() => { $$(".card", $("#gallery")).forEach((c) => { c.dataset.sig = ""; }); renderGallery(); }, 60000); // refresh "x min ago"
   connectEvents();
 })();

@@ -93,6 +93,9 @@ main { flex: 1; min-height: 0; }
 .card .img .more { position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 99px; }
 .card .state { color: var(--muted); font-size: 13px; padding: 10px; text-align: center; }
 .card .state.err { color: var(--danger); }
+.live { display: flex; flex-direction: column; gap: 3px; font-variant-numeric: tabular-nums; }
+.live .stage { color: var(--text); font-weight: 600; }
+.detail .live { margin-top: 4px; }
 .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--surface-2); }
 .bar > i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
 .card .meta { padding: 7px 9px; display: flex; gap: 6px; align-items: center; font-size: 12.5px; }

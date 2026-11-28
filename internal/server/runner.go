@@ -21,15 +21,15 @@ type runner struct {
 	st  *store.Store
 	hub *hub
 
-	mu         sync.Mutex // held while submitting, so events never arrive for unknown prompts
-	total      map[string]int
-	done       map[string]map[string]bool
+	mu         sync.Mutex                  // held while submitting, so events never arrive for unknown prompts
+	tracks     map[string]*tracker         // prompt id -> live state
+	est        map[string]map[string]int64 // prompt id -> expected ms per node (from earlier runs)
 	finalizing map[string]bool
 	queueLeft  int
 }
 
 func newRunner(c *comfy.Client, st *store.Store, h *hub) *runner {
-	return &runner{c: c, st: st, hub: h, total: map[string]int{}, done: map[string]map[string]bool{}, finalizing: map[string]bool{}}
+	return &runner{c: c, st: st, hub: h, tracks: map[string]*tracker{}, est: map[string]map[string]int64{}, finalizing: map[string]bool{}}
 }
 
 func (r *runner) start(ctx context.Context) {
@@ -109,7 +109,7 @@ func (r *runner) submit(ctx context.Context, wf *workflow.Workflow, req submitRe
 			ID: store.NewID(), PromptID: promptID, Batch: batch, Workflow: wf.Name, Values: used, Images: libIDs,
 			Status: store.StatusQueued, Created: time.Now().UTC(), Outputs: []store.Output{},
 		}
-		r.total[promptID] = len(g)
+		r.tracks[promptID] = newTracker(wf.Name, g, info)
 		err = r.st.Runs.Create(run)
 		r.mu.Unlock()
 		if err != nil {
@@ -147,71 +147,43 @@ func (r *runner) onEvent(ev comfy.Event) {
 	if d.PromptID == "" {
 		return
 	}
+	now := time.Now().UTC()
 	r.mu.Lock() // wait for a submit in progress to register the run
 	id, ok := r.st.Runs.ByPrompt(d.PromptID)
-	total := r.total[d.PromptID]
-	if r.done[d.PromptID] == nil {
-		r.done[d.PromptID] = map[string]bool{}
-	}
-	done := r.done[d.PromptID]
-	switch ev.Type {
-	case "execution_cached":
-		for _, n := range d.Nodes {
-			done[n] = true
-		}
-	case "executing":
-		if d.Node != nil {
-			done[*d.Node] = true
-		}
-	}
-	nDone := len(done)
-	r.mu.Unlock()
-	if !ok {
+	t := r.tracks[d.PromptID]
+	if !ok || t == nil {
+		r.mu.Unlock()
 		return
+	}
+	node := ""
+	if d.Node != nil {
+		node = *d.Node
 	}
 	switch ev.Type {
 	case "execution_start":
-		now := time.Now().UTC()
-		r.st.Runs.Update(id, true, func(run *store.Run) {
-			run.Status = store.StatusRunning
-			run.Started = &now
-			run.Progress = &store.Progress{Total: total}
-		})
-	case "execution_cached", "executing":
+		t.start(now)
+		r.est[d.PromptID] = estimates(r.st.Runs.List(), t.workflow)
+	case "execution_cached":
+		t.cached(d.Nodes)
+	case "executing":
+		t.executing(node, now)
+	case "progress":
+		t.progress(node, d.Value, d.Max, now)
+	}
+	snap := t.snapshot(now, r.est[d.PromptID])
+	r.mu.Unlock()
+
+	switch ev.Type {
+	case "execution_start", "execution_cached", "executing", "progress":
 		if ev.Type == "executing" && d.Node == nil {
 			r.finalize(id, d.PromptID)
 			return
 		}
-		node := ""
-		if d.Node != nil {
-			node = *d.Node
-		}
-		r.st.Runs.Update(id, false, func(run *store.Run) {
+		r.st.Runs.Update(id, ev.Type == "execution_start", func(run *store.Run) {
 			if run.Status == store.StatusQueued {
-				now := time.Now().UTC()
 				run.Status, run.Started = store.StatusRunning, &now
 			}
-			p := run.Progress
-			if p == nil {
-				p = &store.Progress{Total: total}
-			}
-			if node != "" && node != p.Node {
-				p.Node, p.Value, p.Max = node, 0, 0
-			}
-			p.Done = nDone
-			run.Progress = p
-		})
-	case "progress":
-		r.st.Runs.Update(id, false, func(run *store.Run) {
-			p := run.Progress
-			if p == nil {
-				p = &store.Progress{Total: total}
-			}
-			p.Value, p.Max = d.Value, d.Max
-			if d.Node != nil {
-				p.Node = *d.Node
-			}
-			run.Progress = p
+			run.Progress = snap
 		})
 	case "execution_success", "execution_error", "execution_interrupted":
 		r.finalize(id, d.PromptID)
@@ -228,11 +200,18 @@ func (r *runner) finalize(id, promptID string) {
 	r.finalizing[promptID] = true
 	r.mu.Unlock()
 	go func() {
+		var timings map[string]int64
+		r.mu.Lock()
+		if t := r.tracks[promptID]; t != nil {
+			t.executing("", time.Now()) // close the last node
+			timings = t.timings
+		}
+		r.mu.Unlock()
 		defer func() {
 			r.mu.Lock()
 			delete(r.finalizing, promptID)
-			delete(r.total, promptID)
-			delete(r.done, promptID)
+			delete(r.tracks, promptID)
+			delete(r.est, promptID)
 			r.mu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -289,6 +268,9 @@ func (r *runner) finalize(id, promptID string) {
 				}
 			default:
 				run.Status = store.StatusDone
+				if len(timings) > 0 {
+					run.Timings = timings
+				}
 				if len(outputs) == 0 {
 					run.Error = "finished without output files"
 				}
@@ -364,6 +346,9 @@ func (r *runner) cancel(ctx context.Context, run store.Run) error {
 	if err := r.c.DeleteQueued(ctx, run.PromptID); err != nil {
 		return err
 	}
+	r.mu.Lock()
+	delete(r.tracks, run.PromptID)
+	r.mu.Unlock()
 	now := time.Now().UTC()
 	r.st.Runs.Update(run.ID, true, func(x *store.Run) {
 		x.Status, x.Finished, x.Progress = store.StatusInterrupted, &now, nil
