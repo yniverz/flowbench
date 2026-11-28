@@ -9,6 +9,9 @@ services:
       FLOWBENCH_TITLE: flowbench
       # optional: only accept requests carrying this header (set it in your reverse proxy)
       # FLOWBENCH_PROXY_KEY: change-me
+      # users from the auth proxy (needs the proxy key), e.g. NetBird SSO:
+      # FLOWBENCH_USER_HEADER: X-NetBird-User
+      # FLOWBENCH_ADMINS: you@example.com
     volumes:
       - data:/data
 

@@ -36,6 +36,9 @@ Environment:
   FLOWBENCH_WORKFLOWS    workflow directory (default $FLOWBENCH_DATA/workflows)
   FLOWBENCH_TITLE        page title (default flowbench)
   FLOWBENCH_PROXY_KEY    if set, requests must carry it in the X-Flowbench-Key header
+  FLOWBENCH_USER_HEADER  header with the signed-in user's identity from the auth proxy, e.g. X-NetBird-User
+                         (enables users; needs FLOWBENCH_PROXY_KEY)
+  FLOWBENCH_ADMINS       comma-separated identities that are always admins (the first one gets old data)
 
 See https://github.com/yniverz/flowbench`
 
@@ -74,14 +77,47 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(env("FLOWBENCH_DATA", "/data"), os.Getenv("FLOWBENCH_WORKFLOWS"))
+	proxyKey := os.Getenv("FLOWBENCH_PROXY_KEY")
+	userHeader := strings.TrimSpace(os.Getenv("FLOWBENCH_USER_HEADER"))
+	if userHeader != "" && proxyKey == "" {
+		return fmt.Errorf("FLOWBENCH_USER_HEADER needs FLOWBENCH_PROXY_KEY: without it anyone reaching flowbench could claim any identity")
+	}
+	admins := map[string]bool{}
+	var firstAdmin string
+	for _, a := range strings.Split(os.Getenv("FLOWBENCH_ADMINS"), ",") {
+		if a = store.NormalizeIdentity(a); a != "" {
+			admins[a] = true
+			if firstAdmin == "" {
+				firstAdmin = a
+			}
+		}
+	}
+	// data from before multi-user support belongs to the first admin (single-user mode: the local user)
+	migrateTo := store.LocalUserID
+	if userHeader != "" {
+		migrateTo = ""
+		if firstAdmin != "" {
+			migrateTo = store.UserIDFor(firstAdmin)
+		}
+	}
+	st, err := store.Open(env("FLOWBENCH_DATA", "/data"), os.Getenv("FLOWBENCH_WORKFLOWS"), migrateTo)
 	if err != nil {
 		return err
 	}
+	if userHeader != "" && firstAdmin != "" {
+		if _, err := st.Users.Touch(store.UserIDFor(firstAdmin), firstAdmin); err != nil {
+			return err
+		}
+	}
+	if userHeader != "" && len(admins) == 0 {
+		slog.Warn("multi-user mode without FLOWBENCH_ADMINS: nobody can manage workflows")
+	}
 	srv := server.New(server.Config{
-		Title:    env("FLOWBENCH_TITLE", "flowbench"),
-		ProxyKey: os.Getenv("FLOWBENCH_PROXY_KEY"),
-		Version:  version,
+		Title:      env("FLOWBENCH_TITLE", "flowbench"),
+		ProxyKey:   proxyKey,
+		Version:    version,
+		UserHeader: userHeader,
+		Admins:     admins,
 	}, c, st)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

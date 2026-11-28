@@ -15,7 +15,8 @@ import (
 	"github.com/yniverz/flowbench/internal/workflow"
 )
 
-// runner submits prompts and follows them through ComfyUI's websocket events.
+// runner submits prompts and follows them through ComfyUI's websocket events. ComfyUI's queue is shared by all
+// users; every prompt is mapped back to its owner, whose private run history receives the progress and results.
 type runner struct {
 	c   *comfy.Client
 	st  *store.Store
@@ -24,12 +25,13 @@ type runner struct {
 	mu         sync.Mutex                  // held while submitting, so events never arrive for unknown prompts
 	tracks     map[string]*tracker         // prompt id -> live state
 	est        map[string]map[string]int64 // prompt id -> expected ms per node (from earlier runs)
+	owner      map[string]string           // prompt id -> user id
 	finalizing map[string]bool
-	queueLeft  int
 }
 
 func newRunner(c *comfy.Client, st *store.Store, h *hub) *runner {
-	return &runner{c: c, st: st, hub: h, tracks: map[string]*tracker{}, est: map[string]map[string]int64{}, finalizing: map[string]bool{}}
+	return &runner{c: c, st: st, hub: h, tracks: map[string]*tracker{}, est: map[string]map[string]int64{},
+		owner: map[string]string{}, finalizing: map[string]bool{}}
 }
 
 func (r *runner) start(ctx context.Context) {
@@ -56,7 +58,7 @@ type submitRequest struct {
 	Count    int               `json:"count"`
 }
 
-func (r *runner) submit(ctx context.Context, wf *workflow.Workflow, req submitRequest, info map[string]*comfy.NodeInfo) ([]store.Run, error) {
+func (r *runner) submit(ctx context.Context, u *store.UserData, wf *workflow.Workflow, req submitRequest, info map[string]*comfy.NodeInfo) ([]store.Run, error) {
 	if req.Count < 1 {
 		req.Count = 1
 	}
@@ -73,11 +75,11 @@ func (r *runner) submit(ctx context.Context, wf *workflow.Workflow, req submitRe
 		if in == nil || in.Kind != "image" {
 			return nil, fmt.Errorf("%q is not an image input of this workflow", name)
 		}
-		im, err := r.st.Library.Get(id)
+		im, err := u.Library.Get(id)
 		if err != nil {
 			return nil, fmt.Errorf("image for %q is no longer in the library", name)
 		}
-		path := r.st.Library.Path(im)
+		path := u.Library.Path(im)
 		ref, err := r.c.UploadImage(ctx, im.ID+"."+im.Ext, func() (io.ReadCloser, error) { return os.Open(path) })
 		if err != nil {
 			return nil, fmt.Errorf("upload %s to ComfyUI: %w", im.Name, err)
@@ -110,15 +112,49 @@ func (r *runner) submit(ctx context.Context, wf *workflow.Workflow, req submitRe
 			Status: store.StatusQueued, Created: time.Now().UTC(), Outputs: []store.Output{},
 		}
 		r.tracks[promptID] = newTracker(wf.Name, g, info)
-		err = r.st.Runs.Create(run)
+		r.owner[promptID] = u.ID
+		err = u.Runs.Create(run)
 		r.mu.Unlock()
 		if err != nil {
 			return runs, err
 		}
-		_ = r.st.Runs.SavePrompt(run.ID, g)
+		_ = u.Runs.SavePrompt(run.ID, g)
 		runs = append(runs, *run)
 	}
 	return runs, nil
+}
+
+// locate finds the owner and run of a prompt (from memory, else by searching all users – e.g. after a restart).
+func (r *runner) locate(promptID string) (*store.UserData, string, bool) {
+	r.mu.Lock()
+	uid := r.owner[promptID]
+	r.mu.Unlock()
+	if uid != "" {
+		if u, err := r.st.User(uid); err == nil {
+			if id, ok := u.Runs.ByPrompt(promptID); ok {
+				return u, id, true
+			}
+		}
+	}
+	for _, u := range r.st.AllUserData() {
+		if id, ok := u.Runs.ByPrompt(promptID); ok {
+			r.mu.Lock()
+			r.owner[promptID] = u.ID
+			r.mu.Unlock()
+			return u, id, true
+		}
+	}
+	return nil, "", false
+}
+
+// allRuns returns every user's runs (for timing estimates – only node durations are used).
+func (r *runner) allRuns() []store.Run {
+	var all []store.Run
+	for _, u := range r.st.AllUserData() {
+		all = append(all, u.Runs.List()...)
+	}
+	store.SortRunsNewestFirst(all)
+	return all
 }
 
 func (r *runner) onEvent(ev comfy.Event) {
@@ -138,9 +174,6 @@ func (r *runner) onEvent(ev comfy.Event) {
 			} `json:"exec_info"`
 		}
 		_ = json.Unmarshal(d.Status, &st)
-		r.mu.Lock()
-		r.queueLeft = st.ExecInfo.QueueRemaining
-		r.mu.Unlock()
 		r.hub.broadcast("queue", map[string]int{"remaining": st.ExecInfo.QueueRemaining})
 		return
 	}
@@ -149,20 +182,29 @@ func (r *runner) onEvent(ev comfy.Event) {
 	}
 	now := time.Now().UTC()
 	r.mu.Lock() // wait for a submit in progress to register the run
-	id, ok := r.st.Runs.ByPrompt(d.PromptID)
 	t := r.tracks[d.PromptID]
-	if !ok || t == nil {
-		r.mu.Unlock()
+	r.mu.Unlock()
+	if t == nil {
+		return // not ours, or from before a restart (reconcile picks those up)
+	}
+	u, id, ok := r.locate(d.PromptID)
+	if !ok {
 		return
 	}
 	node := ""
 	if d.Node != nil {
 		node = *d.Node
 	}
+	if ev.Type == "execution_start" {
+		est := estimates(r.allRuns(), t.workflow)
+		r.mu.Lock()
+		r.est[d.PromptID] = est
+		r.mu.Unlock()
+	}
+	r.mu.Lock()
 	switch ev.Type {
 	case "execution_start":
 		t.start(now)
-		r.est[d.PromptID] = estimates(r.st.Runs.List(), t.workflow)
 	case "execution_cached":
 		t.cached(d.Nodes)
 	case "executing":
@@ -176,22 +218,22 @@ func (r *runner) onEvent(ev comfy.Event) {
 	switch ev.Type {
 	case "execution_start", "execution_cached", "executing", "progress":
 		if ev.Type == "executing" && d.Node == nil {
-			r.finalize(id, d.PromptID)
+			r.finalize(u, id, d.PromptID)
 			return
 		}
-		r.st.Runs.Update(id, ev.Type == "execution_start", func(run *store.Run) {
+		u.Runs.Update(id, ev.Type == "execution_start", func(run *store.Run) {
 			if run.Status == store.StatusQueued {
 				run.Status, run.Started = store.StatusRunning, &now
 			}
 			run.Progress = snap
 		})
 	case "execution_success", "execution_error", "execution_interrupted":
-		r.finalize(id, d.PromptID)
+		r.finalize(u, id, d.PromptID)
 	}
 }
 
-// finalize fetches the history entry of a finished prompt and stores its outputs (once).
-func (r *runner) finalize(id, promptID string) {
+// finalize fetches the history entry of a finished prompt and stores its outputs in the owner's runs (once).
+func (r *runner) finalize(u *store.UserData, id, promptID string) {
 	r.mu.Lock()
 	if r.finalizing[promptID] {
 		r.mu.Unlock()
@@ -212,6 +254,7 @@ func (r *runner) finalize(id, promptID string) {
 			delete(r.finalizing, promptID)
 			delete(r.tracks, promptID)
 			delete(r.est, promptID)
+			delete(r.owner, promptID)
 			r.mu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -229,7 +272,7 @@ func (r *runner) finalize(id, promptID string) {
 			slog.Warn("no history for finished prompt", "run", id, "err", err)
 			return // reconcile will try again
 		}
-		run, ok := r.st.Runs.Get(id)
+		run, ok := u.Runs.Get(id)
 		if !ok || !run.Active() {
 			return
 		}
@@ -245,7 +288,7 @@ func (r *runner) finalize(id, promptID string) {
 			if err != nil {
 				continue
 			}
-			o, err := r.st.Runs.WriteOutput(id, i+1, f.Node, f.Filename, data)
+			o, err := u.Runs.WriteOutput(id, i+1, f.Node, f.Filename, data)
 			if err != nil {
 				slog.Warn("store output", "run", id, "err", err)
 				continue
@@ -253,7 +296,7 @@ func (r *runner) finalize(id, promptID string) {
 			outputs = append(outputs, o)
 		}
 		now := time.Now().UTC()
-		r.st.Runs.Update(id, true, func(run *store.Run) {
+		u.Runs.Update(id, true, func(run *store.Run) {
 			run.Outputs = append(run.Outputs[:0], outputs...)
 			run.Finished = &now
 			run.Progress = nil
@@ -279,12 +322,19 @@ func (r *runner) finalize(id, promptID string) {
 	}()
 }
 
-// reconcile brings active runs in line with ComfyUI's queue and history (missed events, restarts).
+// reconcile brings every user's active runs in line with ComfyUI's queue and history (missed events, restarts)
+// and tells waiting runs how many prompts are ahead of them (of any user – only the count is shown).
 func (r *runner) reconcile(ctx context.Context) {
-	var active []store.Run
-	for _, run := range r.st.Runs.List() {
-		if run.Active() {
-			active = append(active, run)
+	type activeRun struct {
+		u   *store.UserData
+		run store.Run
+	}
+	var active []activeRun
+	for _, u := range r.st.AllUserData() {
+		for _, run := range u.Runs.List() {
+			if run.Active() {
+				active = append(active, activeRun{u, run})
+			}
 		}
 	}
 	if len(active) == 0 {
@@ -296,31 +346,41 @@ func (r *runner) reconcile(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	running, pending := map[string]bool{}, map[string]bool{}
+	running := map[string]bool{}
 	for _, id := range q.Running {
 		running[id] = true
 	}
-	for _, id := range q.Pending {
-		pending[id] = true
+	position := map[string]int{} // pending prompt -> prompts ahead of it (running ones included)
+	for i, id := range q.Pending {
+		position[id] = len(q.Running) + i
 	}
-	for _, run := range active {
+	for _, a := range active {
+		run := a.run
+		ahead, isPending := position[run.PromptID]
 		switch {
 		case running[run.PromptID]:
 			if run.Status == store.StatusQueued {
 				now := time.Now().UTC()
-				r.st.Runs.Update(run.ID, true, func(x *store.Run) { x.Status, x.Started = store.StatusRunning, &now })
+				a.u.Runs.Update(run.ID, true, func(x *store.Run) { x.Status, x.Started = store.StatusRunning, &now })
 			}
-		case pending[run.PromptID]:
+		case isPending:
+			if run.Progress == nil || run.Progress.Ahead != ahead {
+				a.u.Runs.Update(run.ID, false, func(x *store.Run) {
+					if x.Status == store.StatusQueued {
+						x.Progress = &store.Progress{Ahead: ahead, ETA: -1, StepETA: -1, Percent: -1}
+					}
+				})
+			}
 		default:
 			h, err := r.c.History(ctx, run.PromptID)
 			if err != nil {
 				continue
 			}
 			if h != nil {
-				r.finalize(run.ID, run.PromptID)
+				r.finalize(a.u, run.ID, run.PromptID)
 			} else if time.Since(run.Created) > 30*time.Second {
 				now := time.Now().UTC()
-				r.st.Runs.Update(run.ID, true, func(x *store.Run) {
+				a.u.Runs.Update(run.ID, true, func(x *store.Run) {
 					x.Status, x.Finished, x.Progress = store.StatusError, &now, nil
 					x.Error = "ComfyUI no longer knows this prompt (restarted or history cleared?)"
 				})
@@ -329,8 +389,21 @@ func (r *runner) reconcile(ctx context.Context) {
 	}
 }
 
+// runningOwner returns the user id of the prompt ComfyUI is working on ("" if none or unknown).
+func (r *runner) runningOwner(ctx context.Context) (promptID, userID string, err error) {
+	q, err := r.c.Queue(ctx)
+	if err != nil || len(q.Running) == 0 {
+		return "", "", err
+	}
+	promptID = q.Running[0]
+	if u, _, ok := r.locate(promptID); ok {
+		return promptID, u.ID, nil
+	}
+	return promptID, "", nil
+}
+
 // cancel stops a running prompt or removes a waiting one.
-func (r *runner) cancel(ctx context.Context, run store.Run) error {
+func (r *runner) cancel(ctx context.Context, u *store.UserData, run store.Run) error {
 	if !run.Active() {
 		return nil
 	}
@@ -348,9 +421,10 @@ func (r *runner) cancel(ctx context.Context, run store.Run) error {
 	}
 	r.mu.Lock()
 	delete(r.tracks, run.PromptID)
+	delete(r.owner, run.PromptID)
 	r.mu.Unlock()
 	now := time.Now().UTC()
-	r.st.Runs.Update(run.ID, true, func(x *store.Run) {
+	u.Runs.Update(run.ID, true, func(x *store.Run) {
 		x.Status, x.Finished, x.Progress = store.StatusInterrupted, &now, nil
 	})
 	return nil

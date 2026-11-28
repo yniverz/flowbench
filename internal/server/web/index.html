@@ -18,10 +18,12 @@
   <nav class="tabs" role="tablist">
     <button data-view="generate" class="active">Generate</button>
     <button data-view="library">Library</button>
-    <button data-view="workflows">Workflows</button>
+    <button data-view="workflows" hidden>Workflows</button>
+    <button data-view="users" hidden>Users</button>
   </nav>
   <div class="status">
     <span id="status-pill" class="pill">connecting…</span>
+    <span id="me" class="me" hidden></span>
     <button id="btn-interrupt" class="ghost small" title="Stop the image ComfyUI is working on">Stop current</button>
   </div>
 </header>
@@ -97,6 +99,15 @@
       </div>
     </div>
     <div id="wf-list" class="wf-list" data-bg></div>
+  </section>
+
+  <section id="view-users" class="view" data-bg>
+    <div class="users-head" data-bg>
+      <h2>Users</h2>
+      <p class="muted">Everyone who has signed in. Admins see activity only (when, how much, how long, how big) – never prompts, settings or images.
+        Who may sign in at all is decided by the access groups of the NetBird service.</p>
+    </div>
+    <div id="users-list" class="users-list" data-bg></div>
   </section>
 </main>
 

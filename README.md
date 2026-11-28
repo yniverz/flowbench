@@ -37,10 +37,27 @@ volumes:
 
 Open `http://localhost:8080`, go to **Workflows** and drop a workflow file.
 
-flowbench has **no login of its own**. Run it on a trusted network or behind an authenticating reverse proxy
+flowbench has **no passwords of its own**. Run it on a trusted network or behind an authenticating reverse proxy
 (e.g. an SSO proxy). With `FLOWBENCH_PROXY_KEY` set, every request must carry that value in the `X-Flowbench-Key`
 header, so only your proxy (which adds the header) can reach it. ComfyUI itself has no authentication either –
 ideally only flowbench may reach its port.
+
+## Users
+
+Without further settings flowbench is single-user. To have users, let the authenticating proxy pass the signed-in
+user's identity in a header and name it in `FLOWBENCH_USER_HEADER` – e.g. NetBird's reverse proxy sends
+`X-NetBird-User` (the email) on every request behind SSO. The header is only trusted together with
+`FLOWBENCH_PROXY_KEY` (flowbench refuses to start otherwise), because only the proxy knows that key.
+
+* Users are created on their first visit; there is nothing to register.
+* **Everything a user generates or uploads is private**: library, sets, runs and results live in their own folder, and
+  live updates only go to their own browser tabs. Others only see that the shared ComfyUI queue has N prompts ahead.
+* **Admins** (`FLOWBENCH_ADMINS`, plus anyone an admin promotes on the **Users** page) manage the workflows. Other users
+  can run them but not import, edit, rename or delete them.
+* The **Users** page shows admins activity only – when, how many runs, how long, how big, which workflow – never prompts,
+  settings or images.
+* "Stop current" stops only your own image; admins can stop any.
+* Data from a single-user installation is moved to the first entry of `FLOWBENCH_ADMINS` on the first start.
 
 ## Getting a workflow in
 
@@ -75,16 +92,21 @@ installing models or custom nodes.
 | `FLOWBENCH_WORKFLOWS` | `$FLOWBENCH_DATA/workflows` | workflow folder (plain `*.json`, edit or sync it as you like) |
 | `FLOWBENCH_TITLE` | `flowbench` | page title |
 | `FLOWBENCH_PROXY_KEY` | – | require this value in the `X-Flowbench-Key` header |
+| `FLOWBENCH_USER_HEADER` | – | header with the signed-in user's identity, e.g. `X-NetBird-User` (enables users) |
+| `FLOWBENCH_ADMINS` | – | comma-separated identities that are always admins |
 
 ### Data layout
 
 ```
-/data/workflows/<name>.json        API-format workflows (deleted ones go to workflows/.trash/)
-/data/library/<id>.<ext|json>      uploaded images (id = content hash), thumbnails, metadata
-/data/runs/<run>/run.json          values, status, outputs of a run
-/data/runs/<run>/prompt.json       the exact graph sent to ComfyUI
-/data/runs/<run>/out-1.png         results (copied from ComfyUI, so cleaning ComfyUI's output folder is fine)
+/data/workflows/<name>.json                  API-format workflows, shared (deleted ones go to workflows/.trash/)
+/data/users.json                             known users and their admin flag
+/data/users/<user>/library/<id>.<ext|json>   a user's images (id = content hash), thumbnails, metadata
+/data/users/<user>/runs/<run>/run.json       values, status, outputs of a run
+/data/users/<user>/runs/<run>/prompt.json    the exact graph sent to ComfyUI
+/data/users/<user>/runs/<run>/out-1.png      results (copied from ComfyUI, so cleaning its output folder is fine)
 ```
+
+`<user>` is `local` in single-user mode, else a hash of the identity.
 
 Library images are uploaded to ComfyUI (`input/flowbench/`) only when a run uses them.
 

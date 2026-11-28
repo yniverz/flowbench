@@ -8,33 +8,154 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Store bundles everything below the data directory.
+// Store bundles everything below the data directory:
+//
+//	workflows/            shared workflows (admins manage them)
+//	users.json            known users, roles, first/last seen
+//	users/<id>/library/   a user's images – private
+//	users/<id>/runs/      a user's runs and results – private
 type Store struct {
 	WorkflowDir string
-	Library     *Library
-	Runs        *Runs
+	Users       *Registry
+	dataDir     string
+
+	mu       sync.Mutex
+	userData map[string]*UserData
+	OnRun    func(userID string, r Run) // called on every run change, with the owner
+}
+
+// UserData is one user's private library and run history.
+type UserData struct {
+	ID      string
+	Dir     string
+	Library *Library
+	Runs    *Runs
 }
 
 // Open creates the layout below dataDir if needed. workflowDir may live elsewhere (e.g. a read-only mount).
-func Open(dataDir, workflowDir string) (*Store, error) {
+// Data from the single-user layout (data/library, data/runs) is moved to the user migrateTo, if given.
+func Open(dataDir, workflowDir, migrateTo string) (*Store, error) {
 	if workflowDir == "" {
 		workflowDir = filepath.Join(dataDir, "workflows")
 	}
 	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
 		return nil, err
 	}
-	lib, err := openLibrary(filepath.Join(dataDir, "library"))
+	if err := os.MkdirAll(filepath.Join(dataDir, "users"), 0o755); err != nil {
+		return nil, err
+	}
+	reg, err := openRegistry(filepath.Join(dataDir, "users.json"))
 	if err != nil {
 		return nil, err
 	}
-	runs, err := openRuns(filepath.Join(dataDir, "runs"))
+	s := &Store{WorkflowDir: workflowDir, Users: reg, dataDir: dataDir, userData: map[string]*UserData{}}
+	if err := s.migrate(migrateTo); err != nil {
+		return nil, err
+	}
+	// open every user that has data, so active runs are followed after a restart
+	entries, _ := os.ReadDir(filepath.Join(dataDir, "users"))
+	for _, e := range entries {
+		if e.IsDir() && ValidUserID(e.Name()) {
+			if _, err := s.User(e.Name()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return s, nil
+}
+
+// migrate moves the old single-user library and runs into users/<migrateTo>/.
+func (s *Store) migrate(migrateTo string) error {
+	var old []string
+	for _, name := range []string{"library", "runs"} {
+		if fi, err := os.Stat(filepath.Join(s.dataDir, name)); err == nil && fi.IsDir() {
+			old = append(old, name)
+		}
+	}
+	if len(old) == 0 {
+		return nil
+	}
+	if migrateTo == "" || !ValidUserID(migrateTo) {
+		return fmt.Errorf("found data from the single-user layout (%s) but no user to move it to – set FLOWBENCH_ADMINS", strings.Join(old, ", "))
+	}
+	dst := filepath.Join(s.dataDir, "users", migrateTo)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	for _, name := range old {
+		target := filepath.Join(dst, name)
+		if _, err := os.Stat(target); err == nil {
+			return fmt.Errorf("cannot migrate %s: %s already exists", name, target)
+		}
+		if err := os.Rename(filepath.Join(s.dataDir, name), target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var userIDRe = regexp.MustCompile(`^[a-z0-9]{1,32}$`)
+
+// ValidUserID reports whether s is a user id (safe as a directory name).
+func ValidUserID(s string) bool { return userIDRe.MatchString(s) }
+
+// User returns (and opens on first use) a user's private data.
+func (s *Store) User(id string) (*UserData, error) {
+	if !ValidUserID(id) {
+		return nil, fmt.Errorf("invalid user id %q", id)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.userData[id]; ok {
+		return u, nil
+	}
+	dir := filepath.Join(s.dataDir, "users", id)
+	lib, err := openLibrary(filepath.Join(dir, "library"))
 	if err != nil {
 		return nil, err
 	}
-	return &Store{WorkflowDir: workflowDir, Library: lib, Runs: runs}, nil
+	runs, err := openRuns(filepath.Join(dir, "runs"))
+	if err != nil {
+		return nil, err
+	}
+	runs.OnChange = func(r Run) {
+		if s.OnRun != nil {
+			s.OnRun(id, r)
+		}
+	}
+	u := &UserData{ID: id, Dir: dir, Library: lib, Runs: runs}
+	s.userData[id] = u
+	return u, nil
+}
+
+// AllUserData returns every opened user's data.
+func (s *Store) AllUserData() []*UserData {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*UserData, 0, len(s.userData))
+	for _, u := range s.userData {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// DiskUsage sums the sizes of all files of a user.
+func (u *UserData) DiskUsage() int64 {
+	var total int64
+	_ = filepath.WalkDir(u.Dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if fi, err := d.Info(); err == nil {
+				total += fi.Size()
+			}
+		}
+		return nil
+	})
+	return total
 }
 
 var wfNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.+-]{0,79}$`)

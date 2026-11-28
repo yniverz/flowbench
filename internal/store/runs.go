@@ -66,6 +66,7 @@ type Progress struct {
 	Percent float64 `json:"percent"`  // overall estimate 0–100, -1 = unknown
 	Basis   string  `json:"basis"`    // "history" (earlier runs), "steps" (current node only) or ""
 	At      int64   `json:"at"`       // unix ms the estimate was made
+	Ahead   int     `json:"ahead"`    // while queued: prompts (of any user) ahead of this one
 }
 
 // Active reports whether the run may still change.
@@ -261,4 +262,14 @@ func (r *Runs) WriteOutput(id string, n int, node, filename string, data []byte)
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// SortRunsNewestFirst orders runs like Runs.List does.
+func SortRunsNewestFirst(runs []Run) {
+	sort.Slice(runs, func(i, j int) bool {
+		if !runs[i].Created.Equal(runs[j].Created) {
+			return runs[i].Created.After(runs[j].Created)
+		}
+		return runs[i].ID > runs[j].ID
+	})
 }

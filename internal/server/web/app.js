@@ -80,6 +80,7 @@ const S = {
   sel: new Set(),      // selected run ids (compare)
   forms: store.get("forms", {}), // workflow -> {values, random, images}
   modalRun: null,
+  me: { id: "", email: "", admin: false, multi_user: false },
 };
 
 function formState(name) {
@@ -95,6 +96,73 @@ function showView(v) {
   store.set("view", v);
   if (v === "library") renderLibrary();
   if (v === "workflows") renderWorkflowList();
+  if (v === "users") loadUsers();
+}
+
+// ---------- signed-in user & roles ----------
+function applyRole() {
+  const me = S.me;
+  $('.tabs button[data-view="workflows"]').hidden = !me.admin;
+  $('.tabs button[data-view="users"]').hidden = !(me.admin && me.multi_user);
+  const badge = $("#me");
+  if (me.multi_user && me.email) {
+    badge.hidden = false;
+    badge.replaceChildren(el("span", { class: "me-email" }, me.email), me.admin ? el("span", { class: "me-role" }, "admin") : "");
+    badge.title = "Signed in through NetBird";
+  }
+}
+
+// ---------- users (admins) ----------
+const fmtBytes = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(1) + " GB" : b >= 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.round(b / 1024) + " KB");
+
+async function loadUsers() {
+  const box = $("#users-list");
+  let users;
+  try { users = await api("GET", "/api/users"); } catch (e) { box.replaceChildren(el("p", { class: "empty" }, e.message)); return; }
+  if (!users.length) { box.replaceChildren(el("p", { class: "empty" }, "Nobody has signed in yet.")); return; }
+  box.replaceChildren(el("div", { class: "card users-card" }, el("table", { class: "users-table" },
+    el("tr", {}, ["User", "Role", "Last seen", "Runs", "Generation time", "Avg", "Images", "Library", "Disk", ""].map((h) => el("th", {}, h))),
+    users.map((u) => {
+      const isMe = u.id === S.me.id;
+      const role = u.env_admin ? el("span", { class: "tag", title: "Admin through FLOWBENCH_ADMINS (stack setting)" }, "admin · fixed")
+        : el("label", { class: "role", title: isMe ? "You cannot change your own role" : "" },
+          el("input", { type: "checkbox", checked: u.admin, disabled: isMe, onchange: (e) => setAdmin(u, e.target.checked, e.target) }), " admin");
+      const top = Object.entries(u.workflows || {}).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, c]) => `${n} (${c})`).join(", ");
+      return el("tr", {},
+        el("td", {}, el("div", { class: "u-email" }, u.email, isMe ? el("span", { class: "muted" }, " (you)") : ""),
+          el("div", { class: "u-sub" }, "since " + new Date(u.first_seen).toLocaleDateString() + (top ? " · " + top : ""))),
+        el("td", {}, role),
+        el("td", { class: "num" }, ago(u.last_seen)),
+        el("td", { class: "num", title: `${u.done} done · ${u.failed} failed/stopped · ${u.active} active` }, String(u.runs)),
+        el("td", { class: "num" }, u.gen_seconds ? fmtSecs(u.gen_seconds) : "–"),
+        el("td", { class: "num" }, u.avg_seconds ? fmtSecs(u.avg_seconds) : "–"),
+        el("td", { class: "num" }, String(u.images)),
+        el("td", { class: "num" }, String(u.library)),
+        el("td", { class: "num" }, fmtBytes(u.disk_bytes)),
+        el("td", {}, u.runs ? el("button", { class: "small", onclick: () => openUserRuns(u) }, "Activity") : ""));
+    }))));
+}
+
+async function setAdmin(u, admin, box) {
+  try {
+    await api("PATCH", `/api/users/${u.id}`, { admin });
+    toast(`${u.email} is ${admin ? "now an admin" : "no longer an admin"}`);
+  } catch (e) { toast(e.message, true); box.checked = !admin; }
+}
+
+async function openUserRuns(u) {
+  let runs;
+  try { runs = await api("GET", `/api/users/${u.id}/runs`); } catch (e) { toast(e.message, true); return; }
+  openModal(`Activity of ${u.email}`, el("div", {},
+    el("p", { class: "muted" }, "Metadata only – prompts, settings and images stay private."),
+    el("table", { class: "users-table" },
+      el("tr", {}, ["When", "Workflow", "Status", "Duration", "Output"].map((h) => el("th", {}, h))),
+      runs.map((r) => el("tr", {},
+        el("td", { class: "num" }, new Date(r.created).toLocaleString()),
+        el("td", {}, r.workflow),
+        el("td", {}, r.status),
+        el("td", { class: "num" }, r.seconds ? fmtSecs(r.seconds) : "–"),
+        el("td", { class: "num" }, r.outputs.length ? r.outputs.map((o) => (o.width ? `${o.width}×${o.height}` : o.kind) + " · " + fmtBytes(o.bytes)).join(", ") : "–"))))));
 }
 $$(".tabs button").forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
 
@@ -302,8 +370,10 @@ function fmtSecs(s) {
 const peak = new Map();
 function progressInfo(r) {
   if (r.status === "queued") {
-    const ahead = [...S.runs.values()].filter((x) => x.status === "running" || (x.status === "queued" && x.created < r.created)).length;
-    return { pct: 0, lines: ["Waiting in queue", ahead ? `${ahead} ahead` : "up next"] };
+    // the server counts every user's prompts ahead of this one (counts only, nothing else is shared)
+    const ahead = r.progress && typeof r.progress.ahead === "number" ? r.progress.ahead
+      : [...S.runs.values()].filter((x) => x.status === "running" || (x.status === "queued" && x.created < r.created)).length;
+    return { pct: 0, lines: ["Waiting in queue", ahead ? `${ahead} ahead of you` : "up next"] };
   }
   const p = r.progress;
   const elapsed = r.started ? Math.max(0, (Date.now() - new Date(r.started)) / 1000) : 0;
@@ -791,10 +861,19 @@ function connectEvents() {
 // ---------- start ----------
 (async function init() {
   $("#filter-wf").checked = store.get("filterWf", false);
-  showView(store.get("view", "generate")); // right away, so the remembered tab doesn't flash in late
+  try {
+    S.me = await api("GET", "/api/me");
+  } catch (e) {
+    toast("Not signed in: " + e.message, true);
+    return;
+  }
+  applyRole();
+  const allowed = (v) => v === "generate" || v === "library" || (S.me.admin && (v === "workflows" || (v === "users" && S.me.multi_user)));
+  const startView = allowed(store.get("view", "generate")) ? store.get("view", "generate") : "generate";
+  showView(startView); // right away, so the remembered tab doesn't flash in late
   await Promise.all([loadLibrary(), loadWorkflows(), loadRuns()]);
   renderForm();
-  showView(store.get("view", "generate"));
+  showView(startView);
   refreshStatus();
   setInterval(refreshStatus, 15000);
   setInterval(tick, 1000);

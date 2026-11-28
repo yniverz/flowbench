@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -32,6 +31,10 @@ type Config struct {
 	Title    string
 	ProxyKey string // if set, every request (except /healthz) needs header X-Flowbench-Key
 	Version  string
+	// UserHeader names the header the authenticating proxy puts the signed-in user's identity (email) into,
+	// e.g. X-NetBird-User. Empty = single-user mode. Only trusted together with ProxyKey.
+	UserHeader string
+	Admins     map[string]bool // normalized identities that are always admins (FLOWBENCH_ADMINS)
 }
 
 // Server wires store, ComfyUI client and HTTP handlers.
@@ -47,7 +50,7 @@ type Server struct {
 func New(cfg Config, c *comfy.Client, st *store.Store) *Server {
 	h := newHub()
 	s := &Server{cfg: cfg, c: c, st: st, hub: h, run: newRunner(c, st, h)}
-	st.Runs.OnChange = func(r store.Run) { h.broadcast("run", r) }
+	st.OnRun = func(uid string, r store.Run) { h.send(uid, "run", r) }
 	return s
 }
 
@@ -58,19 +61,23 @@ func (s *Server) Start(ctx context.Context) { s.run.start(ctx) }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
-	mux.Handle("GET /api/events", s.hub)
+	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) { s.hub.serve(w, r, identityFrom(r).ID) })
+	mux.HandleFunc("GET /api/me", s.me)
+	mux.HandleFunc("GET /api/users", adminOnly(s.listUsers))
+	mux.HandleFunc("GET /api/users/{id}/runs", adminOnly(s.userRuns))
+	mux.HandleFunc("PATCH /api/users/{id}", adminOnly(s.updateUser))
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("POST /api/interrupt", s.interrupt)
 
 	mux.HandleFunc("GET /api/workflows", s.listWorkflows)
-	mux.HandleFunc("POST /api/workflows", s.importWorkflows)
-	mux.HandleFunc("POST /api/workflows/refresh", s.refreshWorkflows)
+	mux.HandleFunc("POST /api/workflows", adminOnly(s.importWorkflows))
+	mux.HandleFunc("POST /api/workflows/refresh", adminOnly(s.refreshWorkflows))
 	mux.HandleFunc("GET /api/workflows/{name}", s.getWorkflow)
-	mux.HandleFunc("PATCH /api/workflows/{name}", s.renameWorkflow)
-	mux.HandleFunc("DELETE /api/workflows/{name}", s.deleteWorkflow)
-	mux.HandleFunc("GET /api/workflows/{name}/fields", s.getFields)
-	mux.HandleFunc("PUT /api/workflows/{name}/fields", s.putFields)
-	mux.HandleFunc("GET /files/workflows/{name}", s.downloadWorkflow)
+	mux.HandleFunc("PATCH /api/workflows/{name}", adminOnly(s.renameWorkflow))
+	mux.HandleFunc("DELETE /api/workflows/{name}", adminOnly(s.deleteWorkflow))
+	mux.HandleFunc("GET /api/workflows/{name}/fields", adminOnly(s.getFields))
+	mux.HandleFunc("PUT /api/workflows/{name}/fields", adminOnly(s.putFields))
+	mux.HandleFunc("GET /files/workflows/{name}", adminOnly(s.downloadWorkflow))
 
 	mux.HandleFunc("GET /api/library", s.listLibrary)
 	mux.HandleFunc("POST /api/library", s.uploadLibrary)
@@ -101,6 +108,9 @@ func (s *Server) Handler() http.Handler {
 	return s.middleware(mux)
 }
 
+// ud is the signed-in user's private data.
+func ud(r *http.Request) *store.UserData { return identityFrom(r).Data }
+
 func htmlEscape(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#39;").Replace(s)
 }
@@ -112,8 +122,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-		if r.URL.Path != "/healthz" && s.cfg.ProxyKey != "" &&
-			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Flowbench-Key")), []byte(s.cfg.ProxyKey)) != 1 {
+		if r.URL.Path != "/healthz" && !s.checkProxyKey(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -126,7 +135,11 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				return
 			}
 		}
-		next.ServeHTTP(w, r)
+		if r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/static/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		s.withIdentity(next).ServeHTTP(w, r)
 	})
 }
 
@@ -172,8 +185,23 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// interrupt stops the image ComfyUI is working on – the user's own, or anyone's for admins.
 func (s *Server) interrupt(w http.ResponseWriter, r *http.Request) {
-	if err := s.c.Interrupt(r.Context(), ""); err != nil {
+	id := identityFrom(r)
+	promptID, owner, err := s.run.runningOwner(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	if promptID == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "idle": true})
+		return
+	}
+	if owner != id.ID && !id.Admin {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "ComfyUI is working on someone else's image right now"})
+		return
+	}
+	if err := s.c.Interrupt(r.Context(), promptID); err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
@@ -419,7 +447,7 @@ func (s *Server) putFields(w http.ResponseWriter, r *http.Request) {
 // ---- library ----
 
 func (s *Server) listLibrary(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.st.Library.List())
+	writeJSON(w, http.StatusOK, ud(r).Library.List())
 }
 
 func (s *Server) uploadLibrary(w http.ResponseWriter, r *http.Request) {
@@ -444,7 +472,7 @@ func (s *Server) uploadLibrary(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, fh.Filename+": "+err.Error())
 			continue
 		}
-		im, err := s.st.Library.Add(fh.Filename, set, b, "")
+		im, err := ud(r).Library.Add(fh.Filename, set, b, "")
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
@@ -463,7 +491,7 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	im, err := s.st.Library.Update(r.PathValue("id"), body.Name, body.Set)
+	im, err := ud(r).Library.Update(r.PathValue("id"), body.Name, body.Set)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -472,7 +500,7 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
-	if err := s.st.Library.Delete(r.PathValue("id")); err != nil {
+	if err := ud(r).Library.Delete(r.PathValue("id")); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -480,23 +508,23 @@ func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) libraryFile(w http.ResponseWriter, r *http.Request) {
-	im, err := s.st.Library.Get(r.PathValue("id"))
+	im, err := ud(r).Library.Get(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	serveImmutable(w, r, s.st.Library.Path(im))
+	serveImmutable(w, r, ud(r).Library.Path(im))
 }
 
 func (s *Server) libraryThumb(w http.ResponseWriter, r *http.Request) {
-	im, err := s.st.Library.Get(r.PathValue("id"))
+	im, err := ud(r).Library.Get(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	p := s.st.Library.ThumbPath(im.ID)
+	p := ud(r).Library.ThumbPath(im.ID)
 	if _, err := os.Stat(p); err != nil {
-		p = s.st.Library.Path(im)
+		p = ud(r).Library.Path(im)
 	}
 	serveImmutable(w, r, p)
 }
@@ -509,7 +537,7 @@ func serveImmutable(w http.ResponseWriter, r *http.Request, path string) {
 // ---- runs ----
 
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
-	runs := s.st.Runs.List()
+	runs := ud(r).Runs.List()
 	if wf := r.URL.Query().Get("workflow"); wf != "" {
 		filtered := runs[:0]
 		for _, run := range runs {
@@ -537,7 +565,7 @@ func (s *Server) createRuns(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	runs, err := s.run.submit(r.Context(), wf, req, info)
+	runs, err := s.run.submit(r.Context(), ud(r), wf, req, info)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "runs": runs})
 		return
@@ -546,7 +574,7 @@ func (s *Server) createRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
-	run, ok := s.st.Runs.Get(r.PathValue("id"))
+	run, ok := ud(r).Runs.Get(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, store.ErrNotFound)
 		return
@@ -563,7 +591,7 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	run, ok := s.st.Runs.Update(r.PathValue("id"), true, func(x *store.Run) {
+	run, ok := ud(r).Runs.Update(r.PathValue("id"), true, func(x *store.Run) {
 		if body.Note != nil {
 			x.Note = strings.TrimSpace(*body.Note)
 		}
@@ -580,29 +608,29 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	run, ok := s.st.Runs.Get(id)
+	run, ok := ud(r).Runs.Get(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, store.ErrNotFound)
 		return
 	}
 	if run.Active() {
-		_ = s.run.cancel(r.Context(), run)
+		_ = s.run.cancel(r.Context(), ud(r), run)
 	}
-	if err := s.st.Runs.Delete(id); err != nil {
+	if err := ud(r).Runs.Delete(id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.hub.broadcast("run_deleted", map[string]string{"id": id})
+	s.hub.send(identityFrom(r).ID, "run_deleted", map[string]string{"id": id})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
-	run, ok := s.st.Runs.Get(r.PathValue("id"))
+	run, ok := ud(r).Runs.Get(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, store.ErrNotFound)
 		return
 	}
-	if err := s.run.cancel(r.Context(), run); err != nil {
+	if err := s.run.cancel(r.Context(), ud(r), run); err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
@@ -611,7 +639,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) outputToLibrary(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	run, ok := s.st.Runs.Get(id)
+	run, ok := ud(r).Runs.Get(id)
 	n, err := strconv.Atoi(r.PathValue("n"))
 	if !ok || err != nil || n < 0 || n >= len(run.Outputs) {
 		writeErr(w, http.StatusNotFound, store.ErrNotFound)
@@ -622,12 +650,12 @@ func (s *Server) outputToLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = readJSON(r, &body)
 	o := run.Outputs[n]
-	data, err := os.ReadFile(filepath.Join(s.st.Runs.Dir(id), o.File))
+	data, err := os.ReadFile(filepath.Join(ud(r).Runs.Dir(id), o.File))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	im, err := s.st.Library.Add(run.Workflow+"-"+id+"-"+o.File, body.Set, data, "run:"+id)
+	im, err := ud(r).Library.Add(run.Workflow+"-"+id+"-"+o.File, body.Set, data, "run:"+id)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -643,7 +671,7 @@ func (s *Server) runFile(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	p := filepath.Join(s.st.Runs.Dir(id), file)
+	p := filepath.Join(ud(r).Runs.Dir(id), file)
 	if file == "prompt.json" {
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": id + "-prompt.json"}))
 		w.Header().Set("Cache-Control", "no-cache")

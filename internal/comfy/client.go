@@ -14,6 +14,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -175,15 +176,26 @@ func (c *Client) Queue(ctx context.Context) (*QueueState, error) {
 	if err := c.do(ctx, http.MethodGet, "/queue", nil, nil, "", &raw); err != nil {
 		return nil, err
 	}
+	// items are [number, prompt_id, …]; ComfyUI runs the lowest number first, the list itself is unordered
 	ids := func(items [][]json.RawMessage) []string {
-		var out []string
+		type entry struct {
+			n  float64
+			id string
+		}
+		var es []entry
 		for _, it := range items {
 			if len(it) > 1 {
-				var id string
-				if json.Unmarshal(it[1], &id) == nil {
-					out = append(out, id)
+				var e entry
+				_ = json.Unmarshal(it[0], &e.n)
+				if json.Unmarshal(it[1], &e.id) == nil {
+					es = append(es, e)
 				}
 			}
+		}
+		sort.SliceStable(es, func(i, j int) bool { return es[i].n < es[j].n })
+		out := make([]string, len(es))
+		for i, e := range es {
+			out[i] = e.id
 		}
 		return out
 	}
