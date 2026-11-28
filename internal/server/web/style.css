@@ -150,7 +150,7 @@ label { cursor: pointer; }
 main { flex: 1; min-height: 0; }
 .view { display: none; height: 100%; }
 .view.active { display: flex; }
-#view-library.active, #view-workflows.active { flex-direction: column; padding: 16px; gap: 16px; overflow: auto; }
+#view-library.active, #view-workflows.active { flex-direction: column; padding: 16px; gap: 16px; overflow-x: hidden; overflow-y: auto; }
 
 /* ---------- generate ---------- */
 #view-generate.active { gap: 16px; padding: 16px; }
@@ -199,7 +199,9 @@ main { flex: 1; min-height: 0; }
   display: flex; gap: 16px; align-items: center; padding: 8px 14px; border-radius: 12px; flex-wrap: wrap; font-size: 13px;
 }
 .toolbar label { display: flex; gap: 7px; align-items: center; color: var(--muted); }
-.gallery { flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+/* the cards always wrap into the available width, so the gallery only ever scrolls vertically
+   (with "always show scroll bars" on macOS an empty grid could show a stray horizontal bar) */
+.gallery { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 14px; align-content: start; padding: 2px 2px 16px; }
 .card { border-radius: 14px; overflow: hidden; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; position: relative;
   transition: border-color .15s, transform .15s; }
@@ -227,6 +229,7 @@ main { flex: 1; min-height: 0; }
 .star:hover:not(:disabled) { background: none; border: 0; color: var(--text); }
 .star.on { color: var(--text); }
 .empty { color: var(--faint); text-align: center; padding: 48px 20px; grid-column: 1 / -1; }
+#gallery-empty { flex: 1; margin: 0; display: flex; align-items: center; justify-content: center; }
 
 /* ---------- library & workflows ---------- */
 .lib-head, .wf-head { display: flex; gap: 16px; flex-wrap: wrap; align-items: stretch; }

@@ -276,6 +276,7 @@ function renderGallery() {
   const g = $("#gallery");
   const runs = visibleRuns();
   $("#gallery-empty").hidden = runs.length > 0;
+  g.hidden = runs.length === 0; // no empty scroll area above the "No runs yet" note
   const existing = new Map($$(".card", g).map((c) => [c.dataset.id, c]));
   const frag = [];
   for (const r of runs) {
