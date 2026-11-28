@@ -27,11 +27,10 @@ type Client struct {
 	http     *http.Client
 	ClientID string
 
-	mu       sync.Mutex
-	info     map[string]*NodeInfo
-	infoAt   time.Time
-	infoTTL  time.Duration
-	uploaded map[string]bool
+	mu      sync.Mutex
+	info    map[string]*NodeInfo
+	infoAt  time.Time
+	infoTTL time.Duration
 
 	stateMu   sync.RWMutex
 	connected bool
@@ -50,7 +49,6 @@ func New(base string) (*Client, error) {
 		http:     &http.Client{Timeout: 5 * time.Minute},
 		ClientID: "flowbench-" + hex.EncodeToString(id),
 		infoTTL:  10 * time.Minute,
-		uploaded: map[string]bool{},
 	}, nil
 }
 
@@ -359,16 +357,11 @@ func (c *Client) View(ctx context.Context, f FileRef) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
-// UploadImage stores an input image in ComfyUI (subfolder "flowbench") unless this client already did,
-// and returns the value a LoadImage node expects.
+// UploadImage stores an input image in ComfyUI (subfolder "flowbench") and returns the value a LoadImage node
+// expects. It uploads every time on purpose: ComfyUI's input folder can be emptied behind our back (updates,
+// reinstalls, cleanups), and a remembered upload then fails validation with "Invalid image file".
 func (c *Client) UploadImage(ctx context.Context, name string, open func() (io.ReadCloser, error)) (string, error) {
 	ref := "flowbench/" + name
-	c.mu.Lock()
-	done := c.uploaded[name]
-	c.mu.Unlock()
-	if done {
-		return ref, nil
-	}
 	f, err := open()
 	if err != nil {
 		return "", err
@@ -392,9 +385,6 @@ func (c *Client) UploadImage(ctx context.Context, name string, open func() (io.R
 	if err := c.do(ctx, http.MethodPost, "/upload/image", nil, &buf, mw.FormDataContentType(), nil); err != nil {
 		return "", err
 	}
-	c.mu.Lock()
-	c.uploaded[name] = true
-	c.mu.Unlock()
 	return ref, nil
 }
 
