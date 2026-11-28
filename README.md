@@ -15,6 +15,7 @@ exact settings used, and side-by-side comparison. Made for trying out many workf
 * 📜 **Run history** – every result with its values, the exact prompt sent to ComfyUI, notes and stars; rerun or load the settings back
 * ⚖️ **Compare** – up to four runs side by side, differing settings highlighted
 * ⚡ **Live progress** via ComfyUI's websocket, batches of up to 50 runs, cancel / stop
+* 🌑 Quiet dark UI on an animated dot grid (follows the system light/dark setting; respects reduced motion)
 * 🐳 Single static binary, distroless image, runs as non-root; no database (JSON files on a volume)
 
 ## Quick start
