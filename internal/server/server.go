@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -73,7 +74,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workflows", adminOnly(s.importWorkflows))
 	mux.HandleFunc("POST /api/workflows/refresh", adminOnly(s.refreshWorkflows))
 	mux.HandleFunc("GET /api/workflows/{name}", s.getWorkflow)
-	mux.HandleFunc("PATCH /api/workflows/{name}", adminOnly(s.renameWorkflow))
+	mux.HandleFunc("PATCH /api/workflows/{name}", adminOnly(s.updateWorkflow))
 	mux.HandleFunc("DELETE /api/workflows/{name}", adminOnly(s.deleteWorkflow))
 	mux.HandleFunc("GET /api/workflows/{name}/fields", adminOnly(s.getFields))
 	mux.HandleFunc("PUT /api/workflows/{name}/fields", adminOnly(s.putFields))
@@ -91,6 +92,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/runs/{id}", s.getRun)
 	mux.HandleFunc("PATCH /api/runs/{id}", s.updateRun)
 	mux.HandleFunc("DELETE /api/runs/{id}", s.deleteRun)
+	mux.HandleFunc("POST /api/runs/delete", s.deleteRuns)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancelRun)
 	mux.HandleFunc("POST /api/runs/{id}/outputs/{n}/library", s.outputToLibrary)
 	mux.HandleFunc("GET /files/runs/{id}/{file}", s.runFile)
@@ -237,6 +239,7 @@ type workflowJSON struct {
 	*workflow.Workflow
 	Modified time.Time `json:"modified"`
 	Comfy    bool      `json:"comfy_info"` // false: ComfyUI unreachable, types guessed
+	Disabled bool      `json:"disabled"`   // deactivated: hidden from the Generate form, no new runs
 }
 
 func (s *Server) listWorkflows(w http.ResponseWriter, r *http.Request) {
@@ -246,8 +249,13 @@ func (s *Server) listWorkflows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info := s.objectInfo(r.Context())
+	disabled := s.st.DisabledWorkflows()
+	admin := identityFrom(r).Admin
 	out := []workflowJSON{}
 	for _, f := range files {
+		if disabled[f.Name] && !admin {
+			continue // only admins see deactivated workflows (on the Workflows page)
+		}
 		data, err := s.st.ReadWorkflow(f.Name)
 		if err != nil {
 			continue
@@ -259,7 +267,7 @@ func (s *Server) listWorkflows(w http.ResponseWriter, r *http.Request) {
 		} else {
 			wf = workflow.Analyze(f.Name, g, info)
 		}
-		out = append(out, workflowJSON{Workflow: wf, Modified: f.Modified, Comfy: info != nil})
+		out = append(out, workflowJSON{Workflow: wf, Modified: f.Modified, Comfy: info != nil, Disabled: disabled[f.Name]})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -275,12 +283,18 @@ func (s *Server) refreshWorkflows(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getWorkflow(w http.ResponseWriter, r *http.Request) {
-	wf, info, err := s.loadWorkflow(r.Context(), r.PathValue("name"))
+	name := r.PathValue("name")
+	disabled := s.st.WorkflowDisabled(name)
+	if disabled && !identityFrom(r).Admin {
+		writeErr(w, http.StatusNotFound, store.ErrNotFound)
+		return
+	}
+	wf, info, err := s.loadWorkflow(r.Context(), name)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, workflowJSON{Workflow: wf, Comfy: info != nil})
+	writeJSON(w, http.StatusOK, workflowJSON{Workflow: wf, Comfy: info != nil, Disabled: disabled})
 }
 
 func (s *Server) importWorkflows(w http.ResponseWriter, r *http.Request) {
@@ -350,9 +364,11 @@ func (s *Server) importWorkflows(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, map[string]any{"added": added, "errors": errs, "error": strings.Join(errs, "; ")})
 }
 
-func (s *Server) renameWorkflow(w http.ResponseWriter, r *http.Request) {
+// updateWorkflow renames a workflow ({"name": …}) and/or (de)activates it ({"disabled": true|false}).
+func (s *Server) updateWorkflow(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		Disabled *bool  `json:"disabled"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -364,18 +380,28 @@ func (s *Server) renameWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	name := store.CleanWorkflowName(body.Name + ".json")
-	if name == old {
-		writeJSON(w, http.StatusOK, map[string]string{"name": name})
-		return
+	name := old
+	if body.Name != "" {
+		if name = store.CleanWorkflowName(body.Name + ".json"); name != old {
+			name = s.st.FreeWorkflowName(name)
+			wasOff := s.st.WorkflowDisabled(old)
+			if err := s.st.WriteWorkflow(name, data); err != nil {
+				writeErr(w, http.StatusBadRequest, err)
+				return
+			}
+			_ = s.st.TrashWorkflow(old)
+			if wasOff {
+				_ = s.st.SetWorkflowDisabled(name, true)
+			}
+		}
 	}
-	name = s.st.FreeWorkflowName(name)
-	if err := s.st.WriteWorkflow(name, data); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
+	if body.Disabled != nil {
+		if err := s.st.SetWorkflowDisabled(name, *body.Disabled); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
-	_ = s.st.TrashWorkflow(old)
-	writeJSON(w, http.StatusOK, map[string]string{"name": name})
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "disabled": s.st.WorkflowDisabled(name)})
 }
 
 func (s *Server) deleteWorkflow(w http.ResponseWriter, r *http.Request) {
@@ -560,6 +586,10 @@ func (s *Server) createRuns(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if s.st.WorkflowDisabled(req.Workflow) {
+		writeErr(w, http.StatusConflict, fmt.Errorf("workflow %q is deactivated", req.Workflow))
+		return
+	}
 	wf, info, err := s.loadWorkflow(r.Context(), req.Workflow)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -606,22 +636,56 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, run)
 }
 
-func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+// removeRun deletes one of the signed-in user's runs (cancelling it first if it is still active).
+func (s *Server) removeRun(r *http.Request, id string) error {
 	run, ok := ud(r).Runs.Get(id)
 	if !ok {
-		writeErr(w, http.StatusNotFound, store.ErrNotFound)
-		return
+		return store.ErrNotFound
 	}
 	if run.Active() {
 		_ = s.run.cancel(r.Context(), ud(r), run)
 	}
 	if err := ud(r).Runs.Delete(id); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
+		return err
 	}
 	s.hub.send(identityFrom(r).ID, "run_deleted", map[string]string{"id": id})
+	return nil
+}
+
+func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
+	if err := s.removeRun(r, r.PathValue("id")); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, store.ErrNotFound) {
+			code = http.StatusNotFound
+		}
+		writeErr(w, code, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// deleteRuns deletes several runs at once: {"ids": [...]} → {"deleted": [...], "errors": [...]}.
+func (s *Server) deleteRuns(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(body.IDs) > 1000 {
+		writeErr(w, http.StatusBadRequest, errors.New("at most 1000 runs at once"))
+		return
+	}
+	deleted, errs := []string{}, []string{}
+	for _, id := range body.IDs {
+		if err := s.removeRun(r, id); err != nil {
+			errs = append(errs, id+": "+err.Error())
+			continue
+		}
+		deleted = append(deleted, id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "errors": errs})
 }
 
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {

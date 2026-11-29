@@ -15,6 +15,7 @@ import (
 // Store bundles everything below the data directory:
 //
 //	workflows/            shared workflows (admins manage them)
+//	workflow-state.json   which workflows are deactivated (hidden from the Generate form)
 //	users.json            known users, roles, first/last seen
 //	users/<id>/library/   a user's images – private
 //	users/<id>/runs/      a user's runs and results – private
@@ -282,5 +283,9 @@ func (s *Store) TrashWorkflow(name string) error {
 	if err := os.MkdirAll(trash, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(p, filepath.Join(trash, name+"."+time.Now().UTC().Format("20060102-150405")+".json"))
+	if err := os.Rename(p, filepath.Join(trash, name+"."+time.Now().UTC().Format("20060102-150405")+".json")); err != nil {
+		return err
+	}
+	_ = s.dropWorkflowState(name)
+	return nil
 }

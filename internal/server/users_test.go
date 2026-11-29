@@ -178,3 +178,96 @@ func TestMigrationToFirstAdmin(t *testing.T) {
 		t.Fatal("old library folder still there")
 	}
 }
+
+func TestDeactivateWorkflow(t *testing.T) {
+	_, h := newTestServer(t, t.TempDir())
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	mw.WriteField("text", `{"1": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x"}}}`)
+	mw.WriteField("name", "w.json")
+	mw.Close()
+	if rec := call(t, h, "POST", "/api/workflows", "boss@example.com", &buf, mw.FormDataContentType()); rec.Code != 200 {
+		t.Fatalf("import: %d %s", rec.Code, rec.Body)
+	}
+	names := func(user string) map[string]bool {
+		var list []struct {
+			Name     string `json:"name"`
+			Disabled bool   `json:"disabled"`
+		}
+		json.Unmarshal(call(t, h, "GET", "/api/workflows", user, nil, "").Body.Bytes(), &list)
+		out := map[string]bool{}
+		for _, w := range list {
+			out[w.Name] = w.Disabled
+		}
+		return out
+	}
+	patch := func(user, name, body string) int {
+		return call(t, h, "PATCH", "/api/workflows/"+name, user, strings.NewReader(body), "application/json").Code
+	}
+	if c := patch("alice@example.com", "w", `{"disabled": true}`); c != 403 {
+		t.Fatalf("non-admin deactivated: %d", c)
+	}
+	if c := patch("boss@example.com", "w", `{"disabled": true}`); c != 200 {
+		t.Fatalf("deactivate: %d", c)
+	}
+	if got := names("boss@example.com"); !got["w"] {
+		t.Fatalf("admin list: %v", got)
+	}
+	if got := names("alice@example.com"); len(got) != 0 {
+		t.Fatalf("user still sees a deactivated workflow: %v", got)
+	}
+	if rec := call(t, h, "POST", "/api/runs", "alice@example.com", strings.NewReader(`{"workflow": "w"}`), "application/json"); rec.Code != 409 {
+		t.Fatalf("run on deactivated workflow: %d %s", rec.Code, rec.Body)
+	}
+	// renaming keeps the flag, deleting forgets it
+	if c := patch("boss@example.com", "w", `{"name": "v"}`); c != 200 {
+		t.Fatalf("rename: %d", c)
+	}
+	if got := names("boss@example.com"); !got["v"] || len(got) != 1 {
+		t.Fatalf("after rename: %v", got)
+	}
+	if c := patch("boss@example.com", "v", `{"disabled": false}`); c != 200 {
+		t.Fatalf("activate: %d", c)
+	}
+	if got := names("alice@example.com"); len(got) != 1 {
+		t.Fatalf("user list after activate: %v", got)
+	}
+}
+
+func TestBulkDeleteRuns(t *testing.T) {
+	s, h := newTestServer(t, t.TempDir())
+	mk := func(user string, ids ...string) {
+		u, err := s.st.User(store.UserIDFor(user))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids {
+			if err := u.Runs.Create(&store.Run{ID: id, Workflow: "w", Status: "done"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	call(t, h, "GET", "/api/me", "alice@example.com", nil, "")
+	call(t, h, "GET", "/api/me", "bob@example.com", nil, "")
+	mk("alice@example.com", "20261129-120000-aaaaaa", "20261129-120001-bbbbbb", "20261129-120002-cccccc")
+	mk("bob@example.com", "20261129-120003-dddddd")
+	body := `{"ids": ["20261129-120000-aaaaaa", "20261129-120001-bbbbbb", "20261129-120003-dddddd"]}`
+	rec := call(t, h, "POST", "/api/runs/delete", "alice@example.com", strings.NewReader(body), "application/json")
+	var res struct {
+		Deleted []string `json:"deleted"`
+		Errors  []string `json:"errors"`
+	}
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if rec.Code != 200 || len(res.Deleted) != 2 || len(res.Errors) != 1 {
+		t.Fatalf("bulk delete: %d %s", rec.Code, rec.Body)
+	}
+	var left []store.Run
+	json.Unmarshal(call(t, h, "GET", "/api/runs", "alice@example.com", nil, "").Body.Bytes(), &left)
+	if len(left) != 1 || left[0].ID != "20261129-120002-cccccc" {
+		t.Fatalf("alice's runs left: %s", call(t, h, "GET", "/api/runs", "alice@example.com", nil, "").Body)
+	}
+	json.Unmarshal(call(t, h, "GET", "/api/runs", "bob@example.com", nil, "").Body.Bytes(), &left)
+	if len(left) != 1 {
+		t.Fatal("alice deleted bob's run")
+	}
+}

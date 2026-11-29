@@ -195,16 +195,20 @@ async function loadWorkflows(refresh) {
     S.workflows = await api(refresh ? "POST" : "GET", refresh ? "/api/workflows/refresh" : "/api/workflows");
   } catch (e) { toast("Workflows: " + e.message, true); S.workflows = S.workflows || []; }
   const sel = $("#wf-select");
-  sel.replaceChildren(...S.workflows.map((w) => el("option", { value: w.name }, w.name + (w.errors.length ? " ⚠" : ""))));
-  if (!S.workflows.length) sel.append(el("option", { value: "" }, "no workflows – import one under Workflows"));
+  const active = activeWfs();
+  sel.replaceChildren(...active.map((w) => el("option", { value: w.name }, w.name + (w.errors.length ? " ⚠" : ""))));
+  if (!active.length) sel.append(el("option", { value: "" }, S.workflows.length ? "all workflows are deactivated" : "no workflows – import one under Workflows"));
   const want = S.wf || store.get("wf", "");
-  S.wf = S.workflows.some((w) => w.name === want) ? want : (S.workflows[0] && S.workflows[0].name) || null;
+  S.wf = active.some((w) => w.name === want) ? want : (active[0] && active[0].name) || null;
   if (S.wf) sel.value = S.wf;
   renderForm();
   if ($("#view-workflows").classList.contains("active")) renderWorkflowList();
 }
 $("#wf-select").addEventListener("change", (e) => { S.wf = e.target.value; store.set("wf", S.wf); renderForm(); renderGallery(); });
-const currentWf = () => S.workflows.find((w) => w.name === S.wf);
+// deactivated workflows are only listed for admins (Workflows page) and never offered for runs
+const activeWfs = () => S.workflows.filter((w) => !w.disabled);
+const runnableWf = (name) => activeWfs().find((w) => w.name === name);
+const currentWf = () => runnableWf(S.wf);
 
 // ---------- generate: form ----------
 function renderForm() {
@@ -467,7 +471,7 @@ function cardFor(r) {
   if (r.status === "running" || r.status === "queued") {
     img.append(el("div", { class: "bar" }, el("i", { dataset: { live: r.id } })));
   }
-  const chk = el("input", { type: "checkbox", class: "chk", title: "Select for comparison", checked: S.sel.has(r.id),
+  const chk = el("input", { type: "checkbox", class: "chk", title: "Select (compare or delete)", checked: S.sel.has(r.id),
     onchange: (e) => { e.target.checked ? S.sel.add(r.id) : S.sel.delete(r.id); renderGallery(); } });
   const star = el("button", { class: "star" + (r.starred ? " on" : ""), title: "Star", onclick: () => setStar(r, !r.starred) }, r.starred ? "★" : "☆");
   const card = el("div", { class: "card" + (S.sel.has(r.id) ? " sel" : ""), dataset: { id: r.id } },
@@ -488,10 +492,29 @@ function updateSelInfo() {
   $("#btn-compare").disabled = n < 2 || n > 4;
   $("#btn-compare").title = n > 4 ? "Compare up to 4 runs" : "Select 2–4 runs with the checkboxes";
   $("#btn-clear-sel").hidden = n === 0;
+  $("#btn-delete-sel").hidden = n === 0;
+  $("#btn-delete-sel").textContent = n > 1 ? `Delete ${n}` : "Delete";
+  const shown = visibleRuns();
+  $("#btn-sel-all").hidden = !shown.length || shown.every((r) => S.sel.has(r.id));
 }
 $("#filter-wf").addEventListener("change", () => { store.set("filterWf", $("#filter-wf").checked); renderGallery(); });
 $("#filter-star").addEventListener("change", renderGallery);
 $("#btn-clear-sel").addEventListener("click", () => { S.sel.clear(); renderGallery(); });
+$("#btn-sel-all").addEventListener("click", () => { visibleRuns().forEach((r) => S.sel.add(r.id)); renderGallery(); });
+$("#btn-delete-sel").addEventListener("click", async () => {
+  const ids = [...S.sel].filter((id) => S.runs.has(id));
+  if (!ids.length) return;
+  const active = ids.filter((id) => ["queued", "running"].includes(S.runs.get(id).status)).length;
+  const what = ids.length === 1 ? "this run and its results" : `these ${ids.length} runs and their results`;
+  if (!confirm(`Delete ${what}?${active ? ` ${active} still queued/running will be cancelled.` : ""} This cannot be undone.`)) return;
+  try {
+    const res = await api("POST", "/api/runs/delete", { ids });
+    res.deleted.forEach((id) => { S.runs.delete(id); S.sel.delete(id); });
+    (res.errors || []).forEach((e) => toast(e, true));
+    toast(`Deleted ${res.deleted.length} run${res.deleted.length === 1 ? "" : "s"}`);
+  } catch (e) { toast(e.message, true); }
+  renderGallery();
+});
 $("#btn-compare").addEventListener("click", () => openCompare([...S.sel].map((id) => S.runs.get(id)).filter(Boolean)));
 
 async function loadRuns() {
@@ -561,7 +584,7 @@ function openRun(id) {
   const note = el("textarea", { rows: 2, placeholder: "note…" });
   note.value = r.note || "";
   note.addEventListener("change", async () => { try { upsertRun(await api("PATCH", `/api/runs/${r.id}`, { note: note.value })); } catch (e) { toast(e.message, true); } });
-  const wfExists = S.workflows.some((w) => w.name === r.workflow);
+  const wfExists = !!runnableWf(r.workflow);
   const o = () => outs[cur];
   const info = el("div", {},
     el("table", { class: "kv" },
@@ -587,11 +610,11 @@ function openRun(id) {
 }
 
 function applyRun(r) {
-  const wf = S.workflows.find((w) => w.name === r.workflow);
+  const wf = runnableWf(r.workflow);
   if (!wf) return;
   const fs = formState(wf.name);
   for (const inp of wf.inputs) {
-    if (inp.kind === "image") {
+    if (isFileKind(inp.kind)) {
       if ((r.images || {})[inp.name]) fs.images[inp.name] = r.images[inp.name]; else delete fs.images[inp.name];
     } else if (r.values && r.values[inp.name] !== undefined) {
       fs.values[inp.name] = r.values[inp.name];
@@ -608,7 +631,7 @@ function applyRun(r) {
 }
 
 function rerun(r, newSeed) {
-  const wf = S.workflows.find((w) => w.name === r.workflow);
+  const wf = runnableWf(r.workflow);
   if (!wf) return;
   const random = newSeed ? wf.inputs.filter((i) => i.kind === "seed").map((i) => i.name) : [];
   submitRun(r.workflow, r.values || {}, random, r.images || {}, 1);
@@ -632,7 +655,7 @@ function useAsInput(r, n) {
   const kind = o ? o.kind : "image";
   const noun = kind === "audio" ? "song" : "image";
   const choices = [];
-  for (const w of S.workflows) {
+  for (const w of activeWfs()) {
     if (w.errors.length) continue;
     for (const i of w.inputs.filter((x) => x.kind === kind)) choices.push({ wf: w, inp: i });
   }
@@ -809,15 +832,17 @@ function renderWorkflowList() {
     list.replaceChildren(el("p", { class: "empty" }, "No workflows yet. Export one from ComfyUI with \"Export (API)\" and drop it above."));
     return;
   }
-  list.replaceChildren(...S.workflows.map((w) => el("div", { class: "wf-card" },
-    el("h3", {}, w.name),
+  list.replaceChildren(...S.workflows.map((w) => el("div", { class: "wf-card" + (w.disabled ? " off" : "") },
+    el("div", { class: "wf-title" }, el("h3", {}, w.name),
+      el("label", { class: "wf-active", title: "Untick to hide this workflow from the Generate tab (for everyone) without deleting it" },
+        el("input", { type: "checkbox", checked: !w.disabled, onchange: (e) => setWfActive(w, e.target.checked, e.target) }), " active")),
     el("div", { class: "muted" }, `${w.nodes} nodes · ${w.outputs.length} output${w.outputs.length === 1 ? "" : "s"} · changed ${ago(w.modified)}`),
     el("div", { class: "ins" }, w.inputs.length ? w.inputs.map((i) => el("span", { class: "tag", title: i.targets.map((t) => `node ${t.node} ${t.class}.${t.field}`).join("\n") },
       el("b", {}, i.name), " ", i.kind + (i.optional ? "?" : ""))) : el("span", { class: "muted" }, "no inputs yet")),
     w.errors.map((e) => el("div", { class: "note err" }, e)),
     w.warnings.map((e) => el("div", { class: "note warn" }, e)),
     el("div", { class: "actions" },
-      el("button", { class: "small", onclick: () => { S.wf = w.name; store.set("wf", w.name); $("#wf-select").value = w.name; renderForm(); showView("generate"); } }, "Open"),
+      w.disabled ? null : el("button", { class: "small", onclick: () => { S.wf = w.name; store.set("wf", w.name); $("#wf-select").value = w.name; renderForm(); showView("generate"); } }, "Open"),
       el("button", { class: "small", onclick: () => editFields(w.name) }, "Edit inputs"),
       el("button", { class: "small", onclick: () => renameWf(w.name) }, "Rename"),
       el("a", { class: "linkbtn", href: `/files/workflows/${encodeURIComponent(w.name)}` }, "download"),
@@ -858,6 +883,13 @@ async function renameWf(name) {
     if (S.wf === name) { S.wf = res.name; store.set("wf", res.name); }
     await loadWorkflows();
   } catch (e) { toast(e.message, true); }
+}
+async function setWfActive(w, on, box) {
+  try {
+    await api("PATCH", `/api/workflows/${encodeURIComponent(w.name)}`, { disabled: !on });
+    toast(on ? `"${w.name}" is back in the Generate tab` : `"${w.name}" is hidden from the Generate tab`);
+    await loadWorkflows();
+  } catch (e) { toast(e.message, true); box.checked = !on; }
 }
 async function deleteWf(name) {
   if (!confirm(`Delete workflow "${name}"? (It is moved to .trash in the workflow folder; runs keep their results.)`)) return;

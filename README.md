@@ -13,7 +13,7 @@ exact settings used, and side-by-side comparison. Made for trying out many workf
 * 🎵 **Images, video and audio** – results of any kind, songs get a player with waveform; audio files work as inputs too (LoadAudio), e.g. to restyle or vary a clip
 * 🖼️ **Image library** – upload many photos once, group them in sets (e.g. one per person), pick them for image inputs
 * ➖ **Optional images** – leave `in:ref3?` empty and the image node, and whatever depends on it, is removed before queueing
-* 📜 **Run history** – every result with its values, the exact prompt sent to ComfyUI, notes and stars; rerun or load the settings back
+* 📜 **Run history** – every result with its values, the exact prompt sent to ComfyUI, notes and stars; rerun or load the settings back; select several (or all shown) to compare or delete them at once
 * ⚖️ **Compare** – up to four runs side by side, differing settings highlighted
 * ⚡ **Live progress** via ComfyUI's websocket, batches of up to 50 runs, cancel / stop
 * 🌑 Quiet dark UI on an animated dot grid (follows the system light/dark setting; respects reduced motion)
@@ -54,7 +54,8 @@ user's identity in a header and name it in `FLOWBENCH_USER_HEADER` – e.g. NetB
 * **Everything a user generates or uploads is private**: library, sets, runs and results live in their own folder, and
   live updates only go to their own browser tabs. Others only see that the shared ComfyUI queue has N prompts ahead.
 * **Admins** (`FLOWBENCH_ADMINS`, plus anyone an admin promotes on the **Users** page) manage the workflows. Other users
-  can run them but not import, edit, rename or delete them.
+  can run them but not import, edit, rename or delete them. Unticking **active** on a workflow hides it from the
+  Generate form for everyone (no new runs) without deleting it; tick it again to bring it back.
 * The **Users** page shows admins activity only – when, how many runs, how long, how big, which workflow – never prompts,
   settings or images.
 * "Stop current" stops only your own image; admins can stop any.
@@ -100,6 +101,7 @@ installing models or custom nodes.
 
 ```
 /data/workflows/<name>.json                  API-format workflows, shared (deleted ones go to workflows/.trash/)
+/data/workflow-state.json                    which workflows are deactivated
 /data/users.json                             known users and their admin flag
 /data/users/<user>/library/<id>.<ext|json>   a user's images (id = content hash), thumbnails, metadata
 /data/users/<user>/runs/<run>/run.json       values, status, outputs of a run

@@ -275,6 +275,11 @@ main { flex: 1; min-height: 0; }
 .wf-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
 .wf-card { border-radius: var(--r-card); padding: 18px; box-shadow: var(--shadow-sm); }
 .wf-card h3 { margin: 0 0 3px; font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+.wf-title { display: flex; align-items: baseline; gap: 10px; }
+.wf-title h3 { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.wf-active { flex: none; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.wf-card.off { opacity: .55; }
+.wf-card.off:hover, .wf-card.off:focus-within { opacity: .85; }
 .wf-card > .muted { font: 11px var(--mono); color: var(--faint); letter-spacing: .02em; }
 .wf-card .ins { display: flex; flex-wrap: wrap; gap: 5px; margin: 12px 0; }
 .tag { font: 11.5px var(--mono); background: var(--fill); border: 1px solid var(--line); color: var(--faint); border-radius: 6px; padding: 2px 7px; }
