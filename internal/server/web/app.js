@@ -1148,7 +1148,11 @@ function chatHint() {
   if (C.files.some((id) => { const im = libItem(id); return im && itemKind(im) === "audio"; })) parts.push("songs: the model only sees the file name – say what you like about them");
   if (!runnableWf($("#chat-wf").value)) parts.push("pick an available workflow");
   $("#chat-hint").textContent = parts.join(" · ");
-  $("#chat-send").disabled = !!C.live || C.sending || !m || !runnableWf($("#chat-wf").value);
+  const btn = $("#chat-send"), live = !!C.live;
+  btn.classList.toggle("stop", live);
+  btn.title = live ? "Stop the answer" : "Send (Enter)";
+  btn.setAttribute("aria-label", live ? "Stop" : "Send");
+  btn.disabled = !live && (C.sending || !m || !runnableWf($("#chat-wf").value));
 }
 
 async function loadChatList() {
@@ -1233,6 +1237,7 @@ function renderChatLog(scroll) {
   const log = $("#chat-log");
   const msgs = (C.cur && C.cur.messages) || [];
   if (!msgs.length && !C.live) {
+    renderTokens();
     log.replaceChildren(el("div", { class: "chat-intro" },
       el("h3", {}, "What do you want to make?"),
       el("p", { class: "muted" }, "Describe your idea in a few words and attach reference images. The assistant asks about anything unclear, then writes detailed values (prompt, lyrics, sizes …) for the workflow picked above – one click puts them into the Generate form. After generating, use \"Refine prompt\" on a result to continue here with the image attached."),
@@ -1248,10 +1253,31 @@ function renderChatLog(scroll) {
     nodes.unshift(el("div", { class: "fork-note" }, C.cur.fork_at ? `Forked after message ${C.cur.fork_at} of ` : "Forked from the start of ",
       src ? el("button", { type: "button", class: "linkbtn", onclick: () => openChat(src.id) }, src.title || "New idea") : el("span", {}, "a deleted chat")));
   }
+  renderTokens();
   C.quiet = true; // our own scrolling below must not count as the user's
   log.replaceChildren(...nodes);
   log.scrollTop = C.follow ? log.scrollHeight : top;
   requestAnimationFrame(() => { C.quiet = false; });
+}
+
+// renderTokens shows the chat's total token count – live while an answer is written (streamed pieces ≈ tokens; the
+// prompt's tokens are only reported when the answer is done, so the total jumps once then)
+const fmtTok = (n) => (n < 1000 ? String(n) : n < 10000 ? (n / 1000).toFixed(1) + "k" : Math.round(n / 1000) + "k");
+function renderTokens() {
+  const box = $("#chat-tokens");
+  const msgs = (C.cur && C.cur.messages) || [];
+  const done = msgs.reduce((a, m) => a + (m.tokens || 0), 0);
+  const live = C.live ? C.live.pieces || 0 : 0;
+  const total = done + live;
+  box.hidden = total === 0;
+  box.textContent = fmtTok(total) + " tokens";
+  box.classList.toggle("live", !!C.live);
+  const last = [...msgs].reverse().find((m) => m.context);
+  const lm = last && C.status && (C.status.loaded || []).find((x) => x.name === last.model);
+  const lines = [`${total.toLocaleString()} tokens in this chat (prompts + answers, as the model counted them)`];
+  if (C.live) lines.push(`+ ${live.toLocaleString()} being written now; the prompt's tokens are added when the answer is done`);
+  if (last) lines.push(`last answer: ${last.context.toLocaleString()} tokens in context` + (lm && lm.context_length ? ` of ${lm.context_length.toLocaleString()} (${Math.round(100 * last.context / lm.context_length)} %)` : ""));
+  box.title = lines.join("\n");
 }
 
 // updateLive refreshes only the answer being written – the rest of the conversation, the scroll position and an
@@ -1289,6 +1315,7 @@ function updateLive() {
     mdBox.replaceChildren(...md(m.content, true));
   }
   if (C.follow) { C.quiet = true; log.scrollTop = log.scrollHeight; requestAnimationFrame(() => { C.quiet = false; }); }
+  renderTokens();
 }
 
 // Following new text: any scroll up (wheel, finger, scrollbar) stops it at once; it resumes only at the very bottom.
@@ -1637,9 +1664,8 @@ async function useValues(values) {
 // The server writes the answer as a background job: leaving the tab, switching chats or a dropped connection only ends
 // our stream of it – coming back re-attaches. Only the Stop button stops it.
 function beginLive(chatId) {
-  C.live = { role: "assistant", content: "", thinking: "", model: $("#chat-model").value, started: Date.now(), firstAt: 0, contentAt: 0 };
+  C.live = { role: "assistant", content: "", thinking: "", model: $("#chat-model").value, started: Date.now(), firstAt: 0, contentAt: 0, pieces: 0 };
   C.liveFor = chatId;
-  $("#chat-stop").hidden = false;
   clearInterval(C.liveTimer);
   C.liveTimer = setInterval(() => { if (C.live) updateLive(); }, 1000); // keeps the seconds counting
   chatHint();
@@ -1650,7 +1676,7 @@ function detach() {
   if (C.reader) { C.reader.abort(); C.reader = null; }
   C.live = null; C.liveFor = null;
   clearInterval(C.liveTimer); C.liveTimer = null;
-  $("#chat-stop").hidden = true;
+  chatHint();
 }
 
 // readAnswer reads the job's NDJSON stream into C.live; true when the answer is finished
@@ -1675,12 +1701,12 @@ async function readAnswer(res, ctl) {
         const ev = JSON.parse(line);
         const L = C.live;
         if (ev.type === "snapshot") {
-          L.thinking = ev.thinking || ""; L.content = ev.content || ""; L.model = ev.model || L.model; L.revising = ev.revising || "";
+          L.thinking = ev.thinking || ""; L.content = ev.content || ""; L.model = ev.model || L.model; L.revising = ev.revising || ""; L.pieces = ev.pieces || 0;
           if (ev.started) L.started = Date.parse(ev.started);
           L.firstAt = ev.first_at ? Date.parse(ev.first_at) : 0;
           L.contentAt = ev.content_at ? Date.parse(ev.content_at) : 0;
-        } else if (ev.type === "thinking") { L.thinking += ev.text; if (!L.firstAt) L.firstAt = Date.now(); }
-        else if (ev.type === "content") { L.content += ev.text; if (!L.firstAt) L.firstAt = Date.now(); if (!L.contentAt) L.contentAt = Date.now(); }
+        } else if (ev.type === "thinking") { L.pieces++; L.thinking += ev.text; if (!L.firstAt) L.firstAt = Date.now(); }
+        else if (ev.type === "content") { L.pieces++; L.content += ev.text; if (!L.firstAt) L.firstAt = Date.now(); if (!L.contentAt) L.contentAt = Date.now(); }
         else if (ev.type === "reset") { L.thinking = ""; L.content = ""; L.firstAt = 0; L.contentAt = 0; L.revising = ev.text || "checking"; $$(".msg.live .md, .msg.live .thinking").forEach((n) => n.remove()); }
         else if (ev.type === "done") finished = true;
         else if (ev.type === "error") { finished = true; if (ev.error !== "stopped") toast(ev.error, true); }
@@ -1719,7 +1745,6 @@ async function finishLive(chatId) {
   if (C.cur.writing) { attach(chatId); return; } // still going (we gave up re-connecting too early)
   C.live = null; C.liveFor = null;
   clearInterval(C.liveTimer); C.liveTimer = null;
-  $("#chat-stop").hidden = true;
   if (C.openThink.delete("live")) C.openThink.add(String(C.cur.messages.length - 1));
   if ((C.cur.messages[C.cur.messages.length - 1] || {}).runs) loadLibrary(); // results used as inputs land in the library
   refreshChatStatus();
@@ -1748,7 +1773,7 @@ async function sendChat(opts) {
   C.editing = null;
   if (!retry) {
     C.cur.messages.push({ role: "user", content, files });
-    if (!given) { $("#chat-input").value = ""; C.files = []; renderChatFiles(); }
+    if (!given) { $("#chat-input").value = ""; C.fitInput && C.fitInput(); C.files = []; renderChatFiles(); }
   }
   beginLive(chatId);
   renderChatLog(true);
@@ -1773,10 +1798,18 @@ async function sendChat(opts) {
   if (finished) await finishLive(chatId); else attach(chatId);
 }
 
-$("#chat-send").addEventListener("click", () => sendChat());
-$("#chat-stop").addEventListener("click", () => {
-  if (C.liveFor) api("POST", `/api/chats/${C.liveFor}/stop`).catch((e) => toast(e.message, true));
+$("#chat-send").addEventListener("click", () => {
+  if (C.live && C.liveFor) api("POST", `/api/chats/${C.liveFor}/stop`).catch((e) => toast(e.message, true));
+  else sendChat();
 });
+// the input grows with its text (up to a limit), like a chat app
+{
+  const ta = $("#chat-input");
+  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 240) + "px"; };
+  ta.addEventListener("input", fit);
+  C.fitInput = fit;
+  requestAnimationFrame(fit);
+}
 // back from another app/tab: pick up an answer that was written meanwhile
 document.addEventListener("visibilitychange", async () => {
   if (document.hidden || !C.cur || !$("#view-chat").classList.contains("active") || C.reader || C.sending) return;

@@ -181,16 +181,24 @@ type Chunk struct {
 	Content  string
 }
 
+// Usage is what one request cost: Prompt = tokens of the whole prompt (Ollama counts cached ones too, so
+// Prompt+Output is how full the context was), Output = tokens written (thinking included).
+type Usage struct {
+	Prompt int `json:"prompt"`
+	Output int `json:"output"`
+}
+
 // Chat streams the answer; onChunk is called for every piece. It returns when the answer is complete,
-// the context is cancelled or the server fails.
-func (c *Client) Chat(ctx context.Context, req ChatRequest, onChunk func(Chunk) error) error {
+// the context is cancelled or the server fails; the usage is known only when it completed.
+func (c *Client) Chat(ctx context.Context, req ChatRequest, onChunk func(Chunk) error) (Usage, error) {
+	var use Usage
 	body := struct {
 		ChatRequest
 		Stream bool `json:"stream"`
 	}{req, true}
 	res, err := c.do(ctx, http.MethodPost, "/api/chat", body)
 	if err != nil {
-		return err
+		return use, err
 	}
 	defer res.Body.Close()
 	sc := bufio.NewScanner(res.Body)
@@ -205,28 +213,31 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest, onChunk func(Chunk) 
 				Content  string `json:"content"`
 				Thinking string `json:"thinking"`
 			} `json:"message"`
-			Done  bool   `json:"done"`
-			Error string `json:"error"`
+			Done        bool   `json:"done"`
+			Error       string `json:"error"`
+			PromptCount int    `json:"prompt_eval_count"`
+			EvalCount   int    `json:"eval_count"`
 		}
 		if err := json.Unmarshal(line, &ev); err != nil {
-			return fmt.Errorf("ollama: bad stream line: %w", err)
+			return use, fmt.Errorf("ollama: bad stream line: %w", err)
 		}
 		if ev.Error != "" {
-			return errors.New(ev.Error)
+			return use, errors.New(ev.Error)
 		}
 		if ev.Message.Content != "" || ev.Message.Thinking != "" {
 			if err := onChunk(Chunk{Thinking: ev.Message.Thinking, Content: ev.Message.Content}); err != nil {
-				return err
+				return use, err
 			}
 		}
 		if ev.Done {
-			return nil
+			use.Prompt, use.Output = ev.PromptCount, ev.EvalCount
+			return use, nil
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return err
+		return use, err
 	}
-	return errors.New("ollama: the answer ended early")
+	return use, errors.New("ollama: the answer ended early")
 }
 
 // Loaded is a model currently held in memory by the Ollama server.

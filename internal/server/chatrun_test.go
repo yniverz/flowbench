@@ -285,7 +285,7 @@ func scriptedOllama(t *testing.T, answers ...string) (*httptest.Server, func() [
 			a := answers[min(len(reqs), len(answers))-1]
 			mu.Unlock()
 			b, _ := json.Marshal(a)
-			io.WriteString(w, `{"message":{"content":`+string(b)+`},"done":false}`+"\n"+`{"message":{"content":""},"done":true}`+"\n")
+			io.WriteString(w, `{"message":{"content":`+string(b)+`},"done":false}`+"\n"+`{"message":{"content":""},"done":true,"prompt_eval_count":100,"eval_count":20}`+"\n")
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -327,6 +327,9 @@ func TestWrongBlockIsCorrected(t *testing.T) {
 	json.Unmarshal(call(t, h, "GET", "/api/chats/"+ch.ID, "alice@example.com", nil, "").Body.Bytes(), &ch)
 	if len(ch.Messages) != 2 || !strings.HasPrefix(ch.Messages[1].Content, "Editing your photo") {
 		t.Fatalf("stored answer: %+v", ch.Messages)
+	}
+	if ch.Messages[1].Tokens != 240 || ch.Messages[1].Context != 120 {
+		t.Fatalf("tokens %d context %d, want 240 (both attempts) and 120 (the last one)", ch.Messages[1].Tokens, ch.Messages[1].Context)
 	}
 	var run store.Run
 	json.Unmarshal(call(t, h, "GET", "/api/runs/"+ch.Messages[1].Runs[0], "alice@example.com", nil, "").Body.Bytes(), &run)

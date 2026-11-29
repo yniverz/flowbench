@@ -43,6 +43,7 @@ type chatJob struct {
 	contAt   time.Time // first content token – thinking ends here
 	stopped  bool
 	revising string    // why the answer is being written again (shown while it is)
+	pieces   int       // streamed pieces so far, all attempts (Ollama streams about one token per piece)
 	final    *jobEvent // set when finished
 	subs     map[chan jobEvent]struct{}
 }
@@ -60,8 +61,10 @@ func (j *chatJob) publish(ev jobEvent) {
 	now := time.Now()
 	switch ev.Type {
 	case "thinking":
+		j.pieces++
 		j.thinking.WriteString(ev.Text)
 	case "content":
+		j.pieces++
 		j.content.WriteString(ev.Text)
 		if j.contAt.IsZero() {
 			j.contAt = now
@@ -106,6 +109,7 @@ func (j *chatJob) subscribe() (map[string]any, chan jobEvent) {
 	if j.revising != "" {
 		snap["revising"] = j.revising
 	}
+	snap["pieces"] = j.pieces
 	if j.final != nil {
 		return snap, nil
 	}
@@ -144,8 +148,13 @@ func newChatJob(model string) (*chatJob, context.Context) {
 func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *store.UserData, ch *store.Chat, req ollama.ChatRequest) {
 	defer j.cancel()
 	var err error
+	var tokens, contextUsed int
 	for attempt := 0; ; attempt++ {
-		err = s.cfg.Ollama.Chat(ctx, req, func(c ollama.Chunk) error {
+		var use ollama.Usage
+		j.mu.Lock()
+		piecesBefore := j.pieces
+		j.mu.Unlock()
+		use, err = s.cfg.Ollama.Chat(ctx, req, func(c ollama.Chunk) error {
 			if c.Thinking != "" {
 				j.publish(jobEvent{Type: "thinking", Text: c.Thinking})
 			}
@@ -154,6 +163,14 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 			}
 			return nil
 		})
+		if use.Prompt+use.Output > 0 {
+			tokens += use.Prompt + use.Output
+			contextUsed = use.Prompt + use.Output
+		} else { // stopped or failed: no report from Ollama – keep what was counted while it streamed
+			j.mu.Lock()
+			tokens += j.pieces - piecesBefore
+			j.mu.Unlock()
+		}
 		if err != nil || attempt >= 2 {
 			break
 		}
@@ -173,7 +190,7 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 	}
 	j.mu.Lock()
 	msg := store.ChatMessage{Role: "assistant", Content: strings.TrimSpace(j.content.String()), Thinking: strings.TrimSpace(j.thinking.String()),
-		Model: j.model, At: time.Now().UTC()}
+		Model: j.model, At: time.Now().UTC(), Tokens: tokens, Context: contextUsed}
 	stopped := j.stopped
 	j.mu.Unlock()
 	switch {
