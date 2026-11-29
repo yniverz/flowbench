@@ -241,6 +241,8 @@ main { flex: 1; min-height: 0; }
 .star:hover:not(:disabled) { background: none; border: 0; color: var(--text); }
 .star.on { color: var(--text); }
 .empty { color: var(--faint); text-align: center; padding: 48px 20px; grid-column: 1 / -1; }
+/* hint texts on the background: not selectable, so dragging across them only strokes the dots */
+.empty, .chat-intro, .users-head { -webkit-user-select: none; user-select: none; }
 #gallery-empty { flex: 1; margin: 0; display: flex; align-items: center; justify-content: center; }
 
 /* ---------- prompt chat ---------- */
@@ -302,7 +304,11 @@ main { flex: 1; min-height: 0; }
 .values .kv tr.unknown td { opacity: .45; text-decoration: line-through; }
 .values.writing pre { max-height: 160px; overflow: hidden; opacity: .6; }
 .chat-compose { border-top: 1px solid var(--line); padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; transition: background .15s; }
-.chat-compose.drag { background: var(--fill-hi); }
+.chat-main { position: relative; }
+.chat-drop { position: absolute; inset: 8px; z-index: 3; display: none; align-items: center; justify-content: center;
+  border: 1.5px dashed var(--focus); border-radius: 12px; background: var(--scrim); color: var(--text); font-weight: 600;
+  backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); pointer-events: none; }
+.chat-main.drag .chat-drop { display: flex; }
 .chat-compose textarea { min-height: 64px; max-height: 260px; }
 .chat-files { display: flex; gap: 6px; flex-wrap: wrap; }
 .chat-files:empty { display: none; }

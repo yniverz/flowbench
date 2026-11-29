@@ -1309,7 +1309,26 @@ $("#chat-input").addEventListener("paste", async (e) => {
   e.preventDefault();
   addChatFiles(await uploadImages(files, "chat"));
 });
-dropZone($("#chat-compose"), async (files) => addChatFiles(await uploadImages(files.filter((f) => fileMatches(f, "image")), "chat")));
+// the whole conversation (log + input) takes dropped images; a counter keeps the overlay from flickering over children
+{
+  const zone = $(".chat-main");
+  let depth = 0;
+  const hasFiles = (e) => [...(e.dataTransfer && e.dataTransfer.types) || []].includes("Files");
+  zone.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; zone.classList.add("drag"); });
+  zone.addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+  zone.addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; zone.classList.remove("drag"); } });
+  zone.addEventListener("drop", async (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); depth = 0; zone.classList.remove("drag");
+    const all = [...e.dataTransfer.files];
+    const imgs = all.filter((f) => fileMatches(f, "image"));
+    if (imgs.length < all.length) toast("Only images can be attached here – the models can't hear audio", true);
+    if (imgs.length) addChatFiles(await uploadImages(imgs, "chat"));
+  });
+}
+// a file dropped next to a drop zone must not make the browser leave the page to show it
+addEventListener("dragover", (e) => { if ([...(e.dataTransfer && e.dataTransfer.types) || []].includes("Files")) e.preventDefault(); });
+addEventListener("drop", (e) => { if (!e.defaultPrevented) e.preventDefault(); });
 $("#chat-attach").addEventListener("click", () => openPicker("this idea", "image", (im) => addChatFiles([im]), { multi: true, set: "chat" }));
 $("#chat-model").addEventListener("change", () => {
   store.set("chatModel", $("#chat-model").value);

@@ -196,6 +196,16 @@
     if (e.pointerType !== 'mouse'){ hx = hy = phx = phy = -9999; }  // new touch: don't glide from the last spot
     mx = e.clientX; my = e.clientY; down = true;
   });
+  // flowbench: a press on bare background is for the dots – don't start a text selection there (it would highlight
+  // texts like "No runs yet" while dragging). Still take focus away from a field, as a normal click would.
+  addEventListener('mousedown', e => {
+    if (e.button !== 0 || !isBg(e.target)) return;
+    e.preventDefault();
+    const a = document.activeElement;
+    if (a && a !== document.body && typeof a.blur === 'function') a.blur();
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed) sel.removeAllRanges();
+  });
   const release = e => { down = false; if (e && e.pointerType !== 'mouse'){ mx = my = -9999; } };
   addEventListener('pointerup', release);
   addEventListener('pointercancel', release);
