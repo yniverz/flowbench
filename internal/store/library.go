@@ -2,6 +2,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,9 +16,10 @@ import (
 	"time"
 )
 
-// Image is one picture in the library (uploaded or taken from a run).
+// Image is one file in the library (uploaded or taken from a run): a picture or, since 0.7, an audio file.
 type Image struct {
 	ID     string    `json:"id"`
+	Kind   string    `json:"kind"` // "image" or "audio"
 	Name   string    `json:"name"`
 	Set    string    `json:"set"`
 	Ext    string    `json:"ext"`
@@ -51,6 +53,9 @@ func openLibrary(dir string) (*Library, error) {
 		}
 		var im Image
 		if json.Unmarshal(b, &im) == nil && im.ID != "" {
+			if im.Kind == "" {
+				im.Kind = "image" // entries from before audio support
+			}
 			l.items[im.ID] = &im
 		}
 	}
@@ -59,11 +64,41 @@ func openLibrary(dir string) (*Library, error) {
 
 var formatExt = map[string]string{"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif"}
 
-// Add stores an image. Adding the same content again returns the existing entry (moved to set if given).
+// sniffAudio recognises common audio files by their first bytes and returns their extension ("" if not audio).
+func sniffAudio(data []byte) string {
+	has := func(off int, s string) bool { return len(data) >= off+len(s) && string(data[off:off+len(s)]) == s }
+	switch {
+	case has(0, "fLaC"):
+		return "flac"
+	case has(0, "RIFF") && has(8, "WAVE"):
+		return "wav"
+	case has(0, "OggS"):
+		if bytes.Contains(data[:min(len(data), 128)], []byte("OpusHead")) {
+			return "opus"
+		}
+		return "ogg"
+	case has(0, "ID3"):
+		return "mp3"
+	case has(4, "ftyp") && (has(8, "M4A ") || has(8, "M4B ") || has(8, "mp42") || has(8, "isom") || has(8, "dash")):
+		return "m4a"
+	case len(data) > 2 && data[0] == 0xFF && data[1]&0xF6 == 0xF0: // ADTS AAC
+		return "aac"
+	case len(data) > 2 && data[0] == 0xFF && data[1]&0xE0 == 0xE0: // MPEG audio frame
+		return "mp3"
+	}
+	return ""
+}
+
+// Add stores an image or audio file. Adding the same content again returns the existing entry (moved to set if given).
 func (l *Library) Add(name, set string, data []byte, source string) (*Image, error) {
+	kind, ext := "image", ""
 	format, w, h, err := decodeConfig(data)
-	if err != nil {
-		return nil, fmt.Errorf("%s: not a JPEG, PNG, WebP or GIF image", name)
+	if err == nil {
+		ext = formatExt[format]
+	} else if ext = sniffAudio(data); ext != "" {
+		kind = "audio"
+	} else {
+		return nil, fmt.Errorf("%s: not a JPEG, PNG, WebP or GIF image, nor an MP3, FLAC, WAV, OGG/Opus or M4A/AAC audio file", name)
 	}
 	sum := sha256.Sum256(data)
 	id := hex.EncodeToString(sum[:8])
@@ -80,14 +115,16 @@ func (l *Library) Add(name, set string, data []byte, source string) (*Image, err
 		return im, nil
 	}
 	im := &Image{
-		ID: id, Name: filepath.Base(name), Set: set, Ext: formatExt[format], Size: int64(len(data)),
+		ID: id, Kind: kind, Name: filepath.Base(name), Set: set, Ext: ext, Size: int64(len(data)),
 		Width: w, Height: h, Added: time.Now().UTC(), Source: source,
 	}
 	if err := writeFileAtomic(l.Path(im), data); err != nil {
 		return nil, err
 	}
-	if thumb, err := makeThumb(data, 384); err == nil {
-		_ = writeFileAtomic(l.ThumbPath(id), thumb)
+	if kind == "image" {
+		if thumb, err := makeThumb(data, 384); err == nil {
+			_ = writeFileAtomic(l.ThumbPath(id), thumb)
+		}
 	}
 	if err := l.saveMeta(im); err != nil {
 		return nil, err

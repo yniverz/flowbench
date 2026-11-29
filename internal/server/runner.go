@@ -72,12 +72,15 @@ func (r *runner) submit(ctx context.Context, u *store.UserData, wf *workflow.Wor
 			continue
 		}
 		in := wf.Input(name)
-		if in == nil || in.Kind != "image" {
-			return nil, fmt.Errorf("%q is not an image input of this workflow", name)
+		if in == nil || !workflow.IsFileKind(in.Kind) {
+			return nil, fmt.Errorf("%q is not an image or audio input of this workflow", name)
 		}
 		im, err := u.Library.Get(id)
 		if err != nil {
-			return nil, fmt.Errorf("image for %q is no longer in the library", name)
+			return nil, fmt.Errorf("the file for %q is no longer in the library", name)
+		}
+		if im.Kind != in.Kind {
+			return nil, fmt.Errorf("%q needs an %s file, %s is an %s file", name, in.Kind, im.Name, im.Kind)
 		}
 		path := u.Library.Path(im)
 		ref, err := r.c.UploadImage(ctx, im.ID+"."+im.Ext, func() (io.ReadCloser, error) { return os.Open(path) })

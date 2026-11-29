@@ -518,8 +518,8 @@ func (s *Server) libraryFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) libraryThumb(w http.ResponseWriter, r *http.Request) {
 	im, err := ud(r).Library.Get(r.PathValue("id"))
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+	if err != nil || im.Kind != "image" {
+		http.NotFound(w, r) // audio files have no thumbnail
 		return
 	}
 	p := ud(r).Library.ThumbPath(im.ID)

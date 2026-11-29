@@ -35,7 +35,7 @@ func Fields(g Graph, info map[string]*comfy.NodeInfo) []Field {
 			v := Inputs(node)[f]
 			m := exposed[f]
 			kind := kindOf(specFor(info, class, f), class, f, m.Name, v)
-			if kind == "image" {
+			if IsFileKind(kind) {
 				v = nil // input file names of ComfyUI are not interesting here
 			}
 			if s, ok := v.(string); ok && len(s) > 200 {

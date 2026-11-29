@@ -59,7 +59,7 @@
   <section id="view-library" class="view" data-bg>
     <div class="lib-head" data-bg>
       <div id="lib-drop" class="drop">
-        <strong>Drop images here</strong> or <label class="link">choose files<input id="lib-file" type="file" accept="image/*" multiple hidden></label>
+        <strong>Drop images or audio here</strong> or <label class="link">choose files<input id="lib-file" type="file" accept="image/*,audio/*,.flac,.opus,.m4a" multiple hidden></label>
         <div class="row"><label>into set <input id="lib-set" list="set-list" placeholder="e.g. person-a"></label></div>
       </div>
       <div class="lib-tools" data-bg>
@@ -72,7 +72,7 @@
       </div>
     </div>
     <div id="lib-grid" class="lib-grid" data-bg></div>
-    <p id="lib-empty" class="empty" data-bg hidden>The library is empty. Upload photos to use them as inputs (they are sent to ComfyUI only when a run uses them).</p>
+    <p id="lib-empty" class="empty" data-bg hidden>The library is empty. Upload photos or songs to use them as inputs (they are sent to ComfyUI only when a run uses them).</p>
     <datalist id="set-list"></datalist>
   </section>
 

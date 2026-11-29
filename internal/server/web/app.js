@@ -218,17 +218,19 @@ function renderForm() {
   for (const w of wf.warnings) notes.append(el("div", { class: "note warn" }, w));
   if (!wf.comfy_info) notes.append(el("div", { class: "note warn" }, "ComfyUI unreachable – field types are guessed"));
   const fs = formState(wf.name);
-  const images = wf.inputs.filter((i) => i.kind === "image");
-  const others = wf.inputs.filter((i) => i.kind !== "image");
+  const files = wf.inputs.filter((i) => isFileKind(i.kind));
+  const others = wf.inputs.filter((i) => !isFileKind(i.kind));
   const firstText = others.findIndex((i) => i.kind === "textarea");
   const texts = firstText === 0 ? others.filter((i) => i.kind === "textarea") : [];
   const rest = others.filter((i) => !texts.includes(i));
   texts.forEach((i) => form.append(fieldFor(wf, i, fs)));
-  if (images.length) {
+  if (files.length) {
+    const kinds = new Set(files.map((i) => i.kind));
+    const title = files.length === 1 ? files[0].name : kinds.size > 1 ? "Files" : kinds.has("audio") ? "Audio" : "Images";
     const box = el("div", { class: "field" },
-      el("div", { class: "lbl" }, el("span", {}, images.length > 1 ? "Images" : images[0].name),
+      el("div", { class: "lbl" }, el("span", {}, title),
         el("span", { class: "sub" }, "click to pick from the library, or drop a file")),
-      el("div", { class: "slots" }, images.map((i) => slotFor(wf, i, fs))));
+      el("div", { class: "slots" }, files.map((i) => slotFor(wf, i, fs))));
     form.append(box);
   }
   rest.forEach((i) => form.append(fieldFor(wf, i, fs)));
@@ -279,24 +281,34 @@ function fieldFor(wf, inp, fs) {
 }
 
 function libItem(id) { return S.library.find((x) => x.id === id); }
+const isFileKind = (k) => k === "image" || k === "audio";
+const itemKind = (im) => im.kind || "image";
+const fileMatches = (f, kind) => f.type.startsWith(kind + "/") || (kind === "audio" && /\.(mp3|flac|wav|ogg|opus|m4a|aac)$/i.test(f.name));
+
+// libVisual is the small picture of a library item: the thumbnail for images, a waveform for audio.
+function libVisual(im) {
+  if (itemKind(im) === "image") return el("img", { src: `/files/library/${im.id}/thumb`, alt: "", loading: "lazy" });
+  return el("div", { class: "lib-audio" }, waveBars(im.id, 18), el("span", { class: "fmt" }, "♪ " + (im.ext || "").toUpperCase()));
+}
 
 function slotFor(wf, inp, fs) {
   const id = fs.images[inp.name];
   const item = id && libItem(id);
   const slot = el("button", { type: "button", class: "slot" + (item ? " filled" : ""), title: inp.label || inp.name,
-    onclick: () => openPicker(inp.name, (im) => { fs.images[inp.name] = im.id; saveForms(); renderForm(); }) });
+    onclick: () => openPicker(inp.name, inp.kind, (im) => { fs.images[inp.name] = im.id; saveForms(); renderForm(); }) });
   if (item) {
-    slot.append(el("img", { src: `/files/library/${item.id}/thumb`, alt: "" }),
-      el("span", { class: "name" }, inp.name),
+    slot.append(libVisual(item),
+      el("span", { class: "name" }, itemKind(item) === "audio" ? `${inp.name} · ${item.name}` : inp.name),
       el("button", { type: "button", class: "x", title: "Remove", onclick: (e) => { e.stopPropagation(); delete fs.images[inp.name]; saveForms(); renderForm(); } }, "×"));
   } else {
-    slot.append(el("span", {}, "+ ", inp.name, inp.optional ? el("br") : "", inp.optional ? el("small", {}, "optional") : ""));
+    slot.append(el("span", {}, inp.kind === "audio" ? "♪ " : "+ ", inp.name, el("br"), el("small", {}, inp.kind === "audio" ? "audio" : "image"),
+      inp.optional ? el("small", {}, " · optional") : ""));
   }
   slot.addEventListener("dragover", (e) => { e.preventDefault(); slot.classList.add("drag"); });
   slot.addEventListener("dragleave", () => slot.classList.remove("drag"));
   slot.addEventListener("drop", async (e) => {
     e.preventDefault(); slot.classList.remove("drag");
-    const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/"));
+    const files = [...e.dataTransfer.files].filter((f) => fileMatches(f, inp.kind));
     if (!files.length) return;
     const added = await uploadImages(files, S.libSet);
     if (added.length) { fs.images[inp.name] = added[0].id; saveForms(); renderForm(); }
@@ -509,7 +521,9 @@ function valuesTable(r, other) {
   for (const [name, id] of Object.entries(r.images || {})) {
     const im = libItem(id);
     rows.push(el("tr", { class: other && (other.images || {})[name] !== id ? "diff" : "" }, el("td", {}, name),
-      el("td", {}, im ? el("img", { src: `/files/library/${id}/thumb`, alt: im.name, title: im.name }) : el("span", { class: "muted" }, "(deleted image)"))));
+      el("td", {}, !im ? el("span", { class: "muted" }, "(deleted file)")
+        : itemKind(im) === "audio" ? el("span", { class: "kv-audio", title: im.name }, "♪ " + im.name)
+        : el("img", { src: `/files/library/${id}/thumb`, alt: im.name, title: im.name }))));
   }
   for (const k of keys) {
     if ((r.images || {})[k]) continue;
@@ -563,8 +577,8 @@ function openRun(id) {
       el("button", { disabled: !wfExists, onclick: () => { applyRun(r); closeModal(); } }, "Use these settings"),
       el("button", { disabled: !wfExists, onclick: () => rerun(r, false) }, "Run again"),
       el("button", { disabled: !wfExists, onclick: () => rerun(r, true) }, "Run with new seed"),
-      el("button", { disabled: !o() || o().kind !== "image", onclick: () => useAsInput(r, cur) }, "Use as input…"),
-      el("button", { disabled: !o() || o().kind !== "image", onclick: () => outputToLibrary(r, cur) }, "Add to library"),
+      el("button", { disabled: !o() || !isFileKind(o().kind), onclick: () => useAsInput(r, cur) }, "Use as input…"),
+      el("button", { disabled: !o() || !isFileKind(o().kind), onclick: () => outputToLibrary(r, cur) }, "Add to library"),
       o() ? el("a", { class: "linkbtn", href: `/files/runs/${r.id}/${o().file}?download` }, "download") : null,
       el("a", { class: "linkbtn", href: `/files/runs/${r.id}/prompt.json` }, "prompt.json"),
       r.status === "running" || r.status === "queued" ? el("button", { onclick: () => cancelRun(r) }, "Cancel") : null,
@@ -614,13 +628,15 @@ async function outputToLibrary(r, n) {
 
 // useAsInput lets the user send an output image into an image input of any workflow (e.g. an upscaler).
 function useAsInput(r, n) {
+  const o = (r.outputs || [])[n];
+  const kind = o ? o.kind : "image";
+  const noun = kind === "audio" ? "song" : "image";
   const choices = [];
   for (const w of S.workflows) {
     if (w.errors.length) continue;
-    for (const i of w.inputs.filter((x) => x.kind === "image")) choices.push({ wf: w, inp: i });
+    for (const i of w.inputs.filter((x) => x.kind === kind)) choices.push({ wf: w, inp: i });
   }
-  if (!choices.length) { toast("No workflow has an image input", true); return; }
-  const o = (r.outputs || [])[n];
+  if (!choices.length) { toast(`No workflow has an ${kind} input`, true); return; }
   const pick = async (c) => {
     const im = await outputToLibrary(r, n);
     if (!im) return;
@@ -633,16 +649,17 @@ function useAsInput(r, n) {
     closeModal();
     showView("generate");
     renderForm();
-    toast(`Image set as "${c.inp.name}" of ${c.wf.name} – press Run`);
+    toast(`${noun[0].toUpperCase() + noun.slice(1)} set as "${c.inp.name}" of ${c.wf.name} – press Run`);
   };
   const byWf = new Map();
   for (const c of choices) {
     if (!byWf.has(c.wf.name)) byWf.set(c.wf.name, []);
     byWf.get(c.wf.name).push(c);
   }
-  openModal("Use this image as input", el("div", {},
-    o && o.thumb ? el("img", { class: "use-thumb", src: `/files/runs/${r.id}/${o.thumb}`, alt: "" }) : null,
-    el("p", { class: "muted" }, "Pick the workflow and the image field. The image is added to the library (set \"" + targetSet() + "\") and the form opens."),
+  openModal(`Use this ${noun} as input`, el("div", {},
+    o && o.thumb ? el("img", { class: "use-thumb", src: `/files/runs/${r.id}/${o.thumb}`, alt: "" })
+      : kind === "audio" ? el("div", { class: "use-audio" }, waveBars(r.id + ":" + n, 40), audioPlayer(r, o)) : null,
+    el("p", { class: "muted" }, `Pick the workflow and the ${noun} field. The ${noun} is added to the library (set "${targetSet()}") and the form opens.`),
     [...byWf.entries()].map(([name, cs]) => el("div", { class: "use-row" },
       el("strong", {}, name),
       el("div", { class: "actions" }, cs.map((c) => el("button", { class: cs.length === 1 ? "primary" : "", onclick: () => pick(c) },
@@ -704,9 +721,10 @@ function renderLibrary() {
   $("#lib-empty").hidden = S.library.length > 0;
   for (const id of [...S.libSel]) if (!libItem(id)) S.libSel.delete(id);
   $("#lib-grid").replaceChildren(...items.map((im) => {
-    const t = el("div", { class: "thumb" + (S.libSel.has(im.id) ? " sel" : ""), title: `${im.name} · ${im.width}×${im.height}${im.set ? " · " + im.set : ""}`,
+    const dims = itemKind(im) === "audio" ? "audio" : `${im.width}×${im.height}`;
+    const t = el("div", { class: "thumb" + (S.libSel.has(im.id) ? " sel" : ""), title: `${im.name} · ${dims}${im.set ? " · " + im.set : ""}`,
       onclick: () => openLightbox(im) },
-      el("img", { src: `/files/library/${im.id}/thumb`, alt: "", loading: "lazy" }),
+      libVisual(im),
       el("input", { type: "checkbox", class: "chk", checked: S.libSel.has(im.id),
         onclick: (e) => e.stopPropagation(),
         onchange: (e) => { e.target.checked ? S.libSel.add(im.id) : S.libSel.delete(im.id); renderLibrary(); } }),
@@ -714,14 +732,16 @@ function renderLibrary() {
     return t;
   }));
   const n = S.libSel.size;
-  $("#lib-sel-info").textContent = n ? `${n} selected` : "Tick images to move or delete them";
+  $("#lib-sel-info").textContent = n ? `${n} selected` : "Tick files to move or delete them";
   $("#lib-move").disabled = $("#lib-delete").disabled = n === 0;
 }
 
 function openLightbox(im) {
+  const audio = itemKind(im) === "audio";
   openModal(im.name, el("div", { class: "lightbox" },
-    el("img", { src: `/files/library/${im.id}`, alt: "" }),
-    el("p", { class: "muted" }, `${im.width} × ${im.height} · ${(im.size / 1048576).toFixed(1)} MB · set: ${im.set || "none"}${im.source ? " · from " + im.source : ""}`)));
+    audio ? el("div", { class: "audio-big" }, waveBars(im.id, 72), el("audio", { controls: true, preload: "metadata", src: `/files/library/${im.id}` }))
+      : el("img", { src: `/files/library/${im.id}`, alt: "" }),
+    el("p", { class: "muted" }, `${audio ? (im.ext || "").toUpperCase() : `${im.width} × ${im.height}`} · ${(im.size / 1048576).toFixed(1)} MB · set: ${im.set || "none"}${im.source ? " · from " + im.source : ""}`)));
 }
 
 async function uploadImages(files, set) {
@@ -729,12 +749,12 @@ async function uploadImages(files, set) {
   const fd = new FormData();
   files.forEach((f) => fd.append("file", f, f.name));
   if (set && set !== "\u0000") fd.append("set", set);
-  toast(`Uploading ${files.length} image${files.length > 1 ? "s" : ""}…`);
+  toast(`Uploading ${files.length} file${files.length > 1 ? "s" : ""}…`);
   try {
     const res = await api("POST", "/api/library", fd);
     (res.errors || []).forEach((e) => toast(e, true));
     await loadLibrary();
-    if (res.added && res.added.length) toast(`${res.added.length} image${res.added.length > 1 ? "s" : ""} in the library`);
+    if (res.added && res.added.length) toast(`${res.added.length} file${res.added.length > 1 ? "s" : ""} in the library`);
     return res.added || [];
   } catch (e) { toast(e.message, true); return []; }
 }
@@ -744,11 +764,11 @@ function dropZone(zone, onFiles) {
   zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
   zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("drag"); onFiles([...e.dataTransfer.files]); });
 }
-dropZone($("#lib-drop"), (files) => uploadImages(files.filter((f) => f.type.startsWith("image/")), $("#lib-set").value.trim()));
+dropZone($("#lib-drop"), (files) => uploadImages(files.filter((f) => fileMatches(f, "image") || fileMatches(f, "audio")), $("#lib-set").value.trim()));
 $("#lib-file").addEventListener("change", (e) => { uploadImages([...e.target.files], $("#lib-set").value.trim()); e.target.value = ""; });
 $("#lib-delete").addEventListener("click", async () => {
   const ids = [...S.libSel];
-  if (!confirm(`Delete ${ids.length} image(s) from the library? Runs that used them keep their results.`)) return;
+  if (!confirm(`Delete ${ids.length} file(s) from the library? Runs that used them keep their results.`)) return;
   for (const id of ids) { try { await api("DELETE", `/api/library/${id}`); } catch (e) { toast(e.message, true); } }
   S.libSel.clear(); await loadLibrary(); renderLibrary();
 });
@@ -759,25 +779,27 @@ $("#lib-move").addEventListener("click", async () => {
   S.libSel.clear(); await loadLibrary(); renderLibrary();
 });
 
-// image picker for a form slot
-function openPicker(slotName, onPick) {
+// file picker for a form slot (only library items of the slot's kind: image or audio)
+function openPicker(slotName, kind, onPick) {
   let set = S.libSet;
+  const noun = kind === "audio" ? "audio file" : "image";
   const grid = el("div", { class: "picker-grid" });
   const chips = el("div", { class: "chips" });
   const render = () => {
     chips.replaceChildren(...setChips(set, (v) => { set = v; render(); }));
-    const items = libFiltered(set);
+    const items = libFiltered(set).filter((im) => itemKind(im) === kind);
     grid.replaceChildren(...items.map((im) => el("button", { class: "thumb", title: im.name, onclick: () => { onPick(im); closeModal(); } },
-      el("img", { src: `/files/library/${im.id}/thumb`, alt: "", loading: "lazy" }), el("div", { class: "cap" }, im.name))));
-    if (!items.length) grid.append(el("p", { class: "muted" }, "No images here yet – upload some above."));
+      libVisual(im), el("div", { class: "cap" }, im.name))));
+    if (!items.length) grid.append(el("p", { class: "muted" }, `No ${noun}s here yet – upload some above.`));
   };
-  const file = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
-    onchange: async (e) => { const added = await uploadImages([...e.target.files], set); if (added.length === 1) { onPick(added[0]); closeModal(); } else render(); } });
-  const drop = el("div", { class: "drop" }, el("strong", {}, "Drop images"), " or ", el("label", { class: "link" }, "upload", file),
+  const done = (added) => { const ok = added.filter((im) => itemKind(im) === kind); if (ok.length === 1) { onPick(ok[0]); closeModal(); } else render(); };
+  const file = el("input", { type: "file", accept: kind === "audio" ? "audio/*,.flac,.opus,.m4a" : "image/*", multiple: true, hidden: true,
+    onchange: async (e) => done(await uploadImages([...e.target.files], set)) });
+  const drop = el("div", { class: "drop" }, el("strong", {}, `Drop ${noun}s`), " or ", el("label", { class: "link" }, "upload", file),
     el("span", { class: "muted" }, set && set !== "\u0000" ? ` into set "${set}"` : ""));
-  dropZone(drop, async (files) => { const added = await uploadImages(files.filter((f) => f.type.startsWith("image/")), set); if (added.length === 1) { onPick(added[0]); closeModal(); } else render(); });
+  dropZone(drop, async (files) => done(await uploadImages(files.filter((f) => fileMatches(f, kind)), set)));
   render();
-  openModal(`Pick an image for "${slotName}"`, el("div", {}, drop, el("div", { class: "row" }, chips), grid));
+  openModal(`Pick an ${noun} for "${slotName}"`, el("div", {}, drop, el("div", { class: "row" }, chips), grid));
 }
 
 // ---------- workflows view ----------
@@ -847,6 +869,7 @@ async function editFields(name) {
   try { fields = await api("GET", `/api/workflows/${encodeURIComponent(name)}/fields`); } catch (e) { toast(e.message, true); return; }
   const suggest = (f) => {
     if (f.kind === "image") return "image";
+    if (f.kind === "audio") return "audio";
     if (f.kind === "textarea") return /neg/i.test(f.title) ? "negative" : "prompt";
     if (f.kind === "seed") return "seed";
     return f.field;

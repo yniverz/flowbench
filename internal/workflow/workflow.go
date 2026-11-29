@@ -195,6 +195,7 @@ func literalFields(node map[string]any) []string {
 
 var primaryField = map[string]string{
 	"LoadImage":      "image",
+	"LoadAudio":      "audio",
 	"CLIPTextEncode": "text",
 	"PrimitiveInt":   "value", "PrimitiveFloat": "value", "PrimitiveBoolean": "value",
 	"PrimitiveString": "value", "PrimitiveStringMultiline": "value",
@@ -244,6 +245,9 @@ func specFor(info map[string]*comfy.NodeInfo, class, field string) comfy.Spec {
 func kindOf(spec comfy.Spec, class, field, name string, value any) string {
 	if spec.ImageUpload || (strings.HasPrefix(class, "LoadImage") && field == "image") {
 		return "image"
+	}
+	if spec.AudioUpload || (strings.HasPrefix(class, "LoadAudio") && field == "audio") {
+		return "audio"
 	}
 	typ := spec.Type
 	if !spec.Known || !spec.IsWidget() {
@@ -334,19 +338,19 @@ func Analyze(name string, g Graph, info map[string]*comfy.NodeInfo) *Workflow {
 			}
 			in := Input{
 				Name: m.Name, Kind: kind, Label: label, Targets: []Target{t}, Default: value,
-				Min: spec.Min, Max: spec.Max, Step: spec.Step, Optional: m.Optional && kind == "image", Tooltip: spec.Tooltip,
+				Min: spec.Min, Max: spec.Max, Step: spec.Step, Optional: m.Optional && IsFileKind(kind), Tooltip: spec.Tooltip,
 			}
 			if kind == "select" {
 				in.Options = spec.Options
 			}
-			if kind == "image" {
+			if IsFileKind(kind) {
 				in.Default = nil
 			}
 			byName[m.Name] = len(w.Inputs)
 			w.Inputs = append(w.Inputs, in)
 		}
 	}
-	order := map[string]int{"textarea": 0, "image": 1}
+	order := map[string]int{"textarea": 0, "image": 1, "audio": 1}
 	sort.SliceStable(w.Inputs, func(i, j int) bool {
 		oi, ok := order[w.Inputs[i].Kind]
 		if !ok {
@@ -369,6 +373,9 @@ func Analyze(name string, g Graph, info map[string]*comfy.NodeInfo) *Workflow {
 	}
 	return w
 }
+
+// IsFileKind reports whether inputs of this kind are filled from the library (uploaded to ComfyUI per run).
+func IsFileKind(kind string) bool { return kind == "image" || kind == "audio" }
 
 // Input returns the named input or nil.
 func (w *Workflow) Input(name string) *Input {
@@ -394,7 +401,7 @@ func (w *Workflow) Build(values map[string]any, random map[string]bool, images m
 	used := map[string]any{}
 	// optional images left empty: drop their nodes first, so later values skip pruned nodes
 	for _, in := range w.Inputs {
-		if in.Kind != "image" || images[in.Name] != "" {
+		if !IsFileKind(in.Kind) || images[in.Name] != "" {
 			continue
 		}
 		if !in.Optional {
@@ -407,7 +414,7 @@ func (w *Workflow) Build(values map[string]any, random map[string]bool, images m
 	for _, in := range w.Inputs {
 		var v any
 		switch {
-		case in.Kind == "image":
+		case IsFileKind(in.Kind):
 			ref := images[in.Name]
 			if ref == "" {
 				continue

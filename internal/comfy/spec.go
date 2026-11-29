@@ -26,6 +26,7 @@ type Spec struct {
 	Max         *float64 `json:"max,omitempty"`
 	Step        *float64 `json:"step,omitempty"`
 	ImageUpload bool     `json:"image_upload,omitempty"`
+	AudioUpload bool     `json:"audio_upload,omitempty"`
 	Tooltip     string   `json:"tooltip,omitempty"`
 	Required    bool     `json:"required"`
 	Known       bool     `json:"-"` // false when the class or field is not in object_info
@@ -131,6 +132,7 @@ func parseSpec(raw json.RawMessage) Spec {
 			Max         *float64 `json:"max"`
 			Step        *float64 `json:"step"`
 			ImageUpload bool     `json:"image_upload"`
+			AudioUpload bool     `json:"audio_upload"`
 			Tooltip     string   `json:"tooltip"`
 			Options     []any    `json:"options"`
 		}
@@ -138,6 +140,7 @@ func parseSpec(raw json.RawMessage) Spec {
 			s.Multiline = opts.Multiline
 			s.Min, s.Max, s.Step = opts.Min, opts.Max, opts.Step
 			s.ImageUpload = opts.ImageUpload
+			s.AudioUpload = opts.AudioUpload
 			s.Tooltip = opts.Tooltip
 			if s.Type == "COMBO" && len(s.Options) == 0 {
 				for _, v := range opts.Options {

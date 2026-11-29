@@ -371,3 +371,14 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); -webkit
   .pill.ok::before { animation: none; }
   .bar > i { transition: none; }
 }
+
+/* audio items in the library, picker and form slots */
+.lib-audio { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  background: radial-gradient(ellipse at center, var(--fill-hi), var(--fill) 70%); }
+.lib-audio .wave { height: 38%; width: 70%; }
+.lib-audio .fmt { font: 10.5px var(--mono); color: var(--faint); letter-spacing: .05em; }
+.slot .lib-audio { padding-bottom: 16px; }
+.kv-audio { font-size: 12.5px; color: var(--muted); }
+.use-audio { margin-bottom: 10px; display: flex; flex-direction: column; gap: 10px; }
+.use-audio .wave { height: 54px; width: 100%; }
+.use-audio audio { width: 100%; height: 34px; }

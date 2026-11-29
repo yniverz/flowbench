@@ -23,3 +23,29 @@ func TestWriteOutputKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryAcceptsAudio(t *testing.T) {
+	lib, err := openLibrary(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wav := append([]byte("RIFF\x24\x00\x00\x00WAVEfmt "), make([]byte, 32)...)
+	im, err := lib.Add("clip.wav", "drops", wav, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if im.Kind != "audio" || im.Ext != "wav" || im.Set != "drops" {
+		t.Fatalf("got %+v", im)
+	}
+	for name, data := range map[string][]byte{
+		"a.flac": []byte("fLaC\x00\x00\x00\x22"), "b.mp3": []byte("ID3\x04\x00\x00"), "c.opus": []byte("OggS\x00\x02........OpusHead"),
+	} {
+		got, err := lib.Add(name, "", data, "")
+		if err != nil || got.Kind != "audio" {
+			t.Fatalf("%s: %+v %v", name, got, err)
+		}
+	}
+	if _, err := lib.Add("notes.txt", "", []byte("hello"), ""); err == nil {
+		t.Fatal("text file should be rejected")
+	}
+}
