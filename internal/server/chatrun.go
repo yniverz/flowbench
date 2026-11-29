@@ -182,6 +182,32 @@ func (s *Server) startChatRun(ctx context.Context, data *store.UserData, ch *sto
 			}
 			picks = append(picks, imgs[int(n)-1])
 		}
+		if !explicitWish(block, ch) {
+			var originals []convImage
+			for k := len(imgs) - 1; k >= 0; k-- {
+				if imgs[k].LibID != "" {
+					originals = append(originals, imgs[k])
+				}
+			}
+			// edit only originals: a result the user didn't explicitly ask for is replaced by the newest unused original
+			used := map[int]bool{}
+			for _, p := range picks {
+				if p.LibID != "" {
+					used[p.N] = true
+				}
+			}
+			for i, p := range picks {
+				if p.RunID == "" {
+					continue
+				}
+				for _, o := range originals {
+					if !used[o.N] {
+						picks[i], used[o.N] = o, true
+						break
+					}
+				}
+			}
+		}
 	} else {
 		// the block should say; if it doesn't, the user's own attachments come first (newest first), results after
 		required := 0
@@ -264,6 +290,7 @@ func (s *Server) chatImageToLibrary(data *store.UserData, c convImage) (string, 
 
 // checkBlock compares an answer's values block with the workflow it names – the facts the workflows declare, no
 // routing rules – and returns what doesn't fit ("" when it fits or there is no block).
+// A result (generated/edited image) as an image input needs "_why_result" with the user's exact words asking for it.
 func (s *Server) checkBlock(ctx context.Context, ch *store.Chat, content string, imgs []convImage) string {
 	block := valuesBlock(content)
 	if block == nil {
@@ -361,7 +388,44 @@ func (s *Server) checkBlock(ctx context.Context, ch *store.Chat, content string,
 	case len(picked) > w.images:
 		return fmt.Sprintf("%q takes only %d image(s) (%s), but \"_images\" lists %d.", w.name, w.images, strings.Join(w.inputs, ", "), len(picked))
 	}
+	if !explicitWish(block, ch) {
+		var originals []string
+		for _, c := range imgs {
+			if c.LibID != "" {
+				originals = append(originals, fmt.Sprintf("image %d", c.N))
+			}
+		}
+		for _, n := range picked {
+			if imgs[n-1].RunID == "" {
+				continue
+			}
+			if len(originals) > 0 {
+				return fmt.Sprintf("image %d is a result you generated, not an original. Edit only originals (%s) and describe ALL wanted changes, the earlier ones included. Only if the user's last message explicitly asks to work on that result, keep it and add \"_why_result\" with the user's exact words.", n, strings.Join(originals, ", "))
+			}
+			return fmt.Sprintf("image %d is a result you generated and there is no original from the user. Write new values and generate again instead of editing the result. Only if the user's last message explicitly asks to work on that result, keep it and add \"_why_result\" with the user's exact words.", n)
+		}
+	}
 	return ""
+}
+
+// explicitWish reports whether the block's "_why_result" quotes the user's last message – the user explicitly asked to
+// work on a generated result. The quote is checked, so the model can't just claim it.
+func explicitWish(block map[string]any, ch *store.Chat) bool {
+	why, _ := block["_why_result"].(string)
+	norm := func(s string) string {
+		s = strings.ToLower(strings.NewReplacer("“", "", "”", "", "\"", "", "'", "", "’", "", "„", "").Replace(s))
+		return strings.Join(strings.Fields(s), " ")
+	}
+	why = strings.Trim(norm(why), " .,!?")
+	if len([]rune(why)) < 4 {
+		return false
+	}
+	for i := len(ch.Messages) - 1; i >= 0; i-- {
+		if ch.Messages[i].Role == "user" {
+			return strings.Contains(norm(ch.Messages[i].Content), why)
+		}
+	}
+	return false
 }
 
 var numberedQuestion = regexp.MustCompile(`(?m)^\s*(\d+[.)]|[-*•])\s.*\?`)

@@ -188,7 +188,7 @@ func TestChatSwitchesWorkflowAndPicksImages(t *testing.T) {
 		t.Fatalf("numbering: %+v", imgs)
 	}
 	// the model switches to the edit workflow and picks the result (image 2)
-	answer := "Switching to edit.\n```flowbench\n{\"_workflow\": \"edit\", \"_images\": [2], \"prompt\": \"add a hat\"}\n```"
+	answer := "Switching to edit.\n```flowbench\n{\"_workflow\": \"edit\", \"_images\": [2], \"_why_result\": \"the cat in the result\", \"prompt\": \"add a hat\"}\n```"
 	runs, err := s.startChatRun(context.Background(), u, ch, answer, imgs)
 	if err != nil || len(runs) != 1 || runs[0].Workflow != "edit" {
 		t.Fatalf("runs %+v err %v", runs, err)
@@ -245,8 +245,8 @@ func TestNoWorkflowRules(t *testing.T) {
 		t.Fatalf("run workflow %q", run.Workflow)
 	}
 	p := s.chatSystemPrompt(context.Background(), "t2i", true)
-	if !strings.Contains(p, "start from the original and describe all") {
-		t.Fatal("no advice about starting from the original picture")
+	if !strings.Contains(p, "EDIT ONLY ORIGINALS") || !strings.Contains(p, `"_why_result"`) {
+		t.Fatal("no rule about editing only originals")
 	}
 	if strings.Contains(p, "WHICH WORKFLOW") || !strings.Contains(p, `"_workflow": "<exact name>"`) || !strings.Contains(p, `SELECTED by the user: "t2i"`) {
 		t.Fatalf("system prompt:\n%s", p)
@@ -321,6 +321,9 @@ func TestWrongBlockIsCorrected(t *testing.T) {
 	}
 	msgs := r[1]["messages"].([]any)
 	note := msgs[len(msgs)-1].(map[string]any)["content"].(string)
+	if msgs[len(msgs)-1].(map[string]any)["role"] != "system" || len(msgs) != len(r[0]["messages"].([]any))+1 {
+		t.Fatalf("the correction must be the conversation plus one note (no draft): %d vs %d messages", len(msgs), len(r[0]["messages"].([]any)))
+	}
 	if !strings.Contains(note, `"t2i" takes no images`) || !strings.Contains(note, `"edit" (image inputs: image)`) {
 		t.Fatalf("correction note: %s", note)
 	}
@@ -335,5 +338,70 @@ func TestWrongBlockIsCorrected(t *testing.T) {
 	json.Unmarshal(call(t, h, "GET", "/api/runs/"+ch.Messages[1].Runs[0], "alice@example.com", nil, "").Body.Bytes(), &run)
 	if run.Workflow != "edit" || run.Images["image"] != img {
 		t.Fatalf("run %q %v", run.Workflow, run.Images)
+	}
+}
+
+func TestOriginalsOnly(t *testing.T) {
+	block := func(imgs, why string) string {
+		w := ""
+		if why != "" {
+			w = `, "_why_result": "` + why + `"`
+		}
+		return "```flowbench\n{\"_workflow\": \"edit\", \"_images\": " + imgs + w + ", \"prompt\": \"hat and scarf\"}\n```"
+	}
+	for _, tc := range []struct {
+		name     string
+		userMsg  string
+		answers  []string
+		requests int
+		wantOrig bool
+	}{
+		{"model switches to the original after the reminder", "now also a scarf", []string{block("[2]", ""), block("[1]", "")}, 2, true},
+		{"model insists without the user's words → original anyway", "now also a scarf", []string{block("[2]", "")}, 3, true},
+		{"user asked for the result → kept", "take this one and also add a scarf", []string{block("[2]", "take this one")}, 1, false},
+		{"made-up quote doesn't count", "now also a scarf", []string{block("[2]", "use the result please")}, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fo, reqs := scriptedOllama(t, tc.answers...)
+			fc, _ := fakeComfy(t)
+			st, _ := store.Open(t.TempDir(), "", store.UserIDFor("boss@example.com"))
+			st.WriteWorkflow("edit", []byte(`{"1": {"class_type": "LoadImage", "_meta": {"title": "in:image"}, "inputs": {"image": "a.png"}},
+				"2": {"class_type": "TextEncodeQwenImage21", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+				"3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+			c, _ := comfy.New(fc.URL)
+			oc, _ := ollama.New(fo.URL)
+			s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Ollama: oc}, c, st)
+			h := s.Handler()
+			img := upload(t, h, "alice@example.com", pngBytes(t, color.RGBA{5, 6, 7, 255}))
+			u, _ := st.User(store.UserIDFor("alice@example.com"))
+			// earlier round: the original was edited once (the result is image 2)
+			runID := "20261130-100000-abcdef"
+			u.Runs.Create(&store.Run{ID: runID, Workflow: "edit", Status: store.StatusQueued})
+			o, _ := u.Runs.WriteOutput(runID, 1, "3", "out.png", pngBytes(t, color.RGBA{200, 0, 0, 255}))
+			u.Runs.Update(runID, true, func(r *store.Run) { r.Status = store.StatusDone; r.Outputs = []store.Output{o} })
+			ch, _ := u.Chats.New("m:9b", "edit")
+			ch.Messages = []store.ChatMessage{
+				{Role: "user", Content: "add a hat", Files: []string{img}},
+				{Role: "assistant", Content: block("[1]", ""), Runs: []string{runID}},
+			}
+			u.Chats.Save(ch)
+			body, _ := json.Marshal(map[string]any{"content": tc.userMsg, "model": "m:9b", "workflow": "edit"})
+			call(t, h, "POST", "/api/chats/"+ch.ID+"/messages", "alice@example.com", strings.NewReader(string(body)), "application/json")
+			r := reqs()
+			if len(r) != tc.requests {
+				t.Fatalf("%d model requests, want %d", len(r), tc.requests)
+			}
+			if len(r) > 1 {
+				msgs := r[1]["messages"].([]any)
+				if note := msgs[len(msgs)-1].(map[string]any)["content"].(string); !strings.Contains(note, "Edit only originals (image 1)") {
+					t.Fatalf("reminder: %s", note)
+				}
+			}
+			got, _ := u.Chats.Get(ch.ID)
+			run, _ := u.Runs.Get(got.Messages[3].Runs[0])
+			if isOrig := run.Images["image"] == img; isOrig != tc.wantOrig {
+				t.Fatalf("input is the original: %v, want %v", isOrig, tc.wantOrig)
+			}
+		})
 	}
 }

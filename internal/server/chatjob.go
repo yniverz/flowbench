@@ -149,6 +149,8 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 	defer j.cancel()
 	var err error
 	var tokens, contextUsed int
+	base := append([]ollama.Message{}, req.Messages...)
+	var notes []string
 	for attempt := 0; ; attempt++ {
 		var use ollama.Usage
 		j.mu.Lock()
@@ -181,11 +183,11 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 		if problem == "" || stopped {
 			break
 		}
-		// tell the model what doesn't fit and let it write the answer again; the user sees only the corrected one
-		req.Messages = append(req.Messages,
-			ollama.Message{Role: "assistant", Content: answer},
-			ollama.Message{Role: "user", Content: "[flowbench check – not from the user] Your values can't be run: " + problem +
-				" Decide again what the user wants and write your whole answer again with fitting \"_workflow\" and \"_images\". The user doesn't see this note and your first answer – don't mention either, write as if answering for the first time."})
+		// answer again from the same conversation plus a note about the problem – without showing the model its draft
+		// (small models apologise for a draft the user never saw)
+		notes = append(notes, problem)
+		req.Messages = append(append([]ollama.Message{}, base...), ollama.Message{Role: "system", Content: "Important for this answer: " +
+			strings.Join(notes, " ") + " Answer the user's last message now with this in mind. Don't mention this note."})
 		j.publish(jobEvent{Type: "reset", Text: problem})
 	}
 	j.mu.Lock()

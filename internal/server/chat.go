@@ -323,7 +323,7 @@ type convImage struct {
 
 func (c convImage) note() string {
 	if c.RunID != "" {
-		return fmt.Sprintf("[image %d: result generated from your values, %d×%d]", c.N, c.Width, c.Height)
+		return fmt.Sprintf("[image %d: result generated from your values, %d×%d – not an edit input unless the user explicitly asks to work on this result]", c.N, c.Width, c.Height)
 	}
 	return fmt.Sprintf("[image %d: attached %q, %d×%d]", c.N, c.Name, c.Width, c.Height)
 }
@@ -475,11 +475,15 @@ How to work:
    "_images": [N, …] – which images of this conversation go into that workflow's image inputs, in the order the inputs
      are listed. The messages number every image ("image 1", "image 2" …) and say whether the user attached it or it
      is a result you generated – pick the one(s) the user means. Use [] when the workflow takes no images.
-     When an image should be changed again, think about which picture to start from. Every edit of an edit loses a
-     little quality and drifts further from the user's original. If the wish can be done as ONE edit of the original
-     picture (e.g. "the hat green instead of red" = original + a green hat), start from the original and describe all
-     wanted changes at once. Start from the latest result only when it has something the user wants to keep that
-     would be hard to get again. Say in a few words which picture you start from.
+     EDIT ONLY ORIGINALS: an image input gets the user's ORIGINAL picture (one the user attached) – not a result you
+     generated and not an already edited image, even when the user's wish builds on earlier rounds. Every edit of an
+     edit loses quality and drifts away from the original, so instead describe ALL wanted changes (the earlier ones
+     included) in one edit of the original: "now also a scarf" after "add a hat" = original + hat + scarf.
+     Use a generated or edited image as input ONLY when the user's last message explicitly asks to work on that result
+     ("take this one", "edit the last image", "keep this and …") – then add "_why_result": "<the user's exact words>"
+     (flowbench checks the quote; without it the original is used). Without any attached original, a change means
+     writing new values and generating again – not editing your result. Say in a few words which picture you start
+     from.
    Start from the user's idea only: the workflow's built-in example texts are not shown to you and are not the user's.
    %GENERATE%
 4. After the block, add one or two sentences on the main choices and offer two or three concrete variations. When the
