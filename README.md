@@ -15,6 +15,11 @@ exact settings used, and side-by-side comparison. Made for trying out many workf
 * ➖ **Optional images** – leave `in:ref3?` empty and the image node, and whatever depends on it, is removed before queueing
 * 📜 **Run history** – every result with its values, the exact prompt sent to ComfyUI, notes and stars; rerun or load the settings back; select several (or all shown) to compare or delete them at once
 * ⚖️ **Compare** – up to four runs side by side, differing settings highlighted
+* 💬 **Prompt assistant** (optional, with a local [Ollama](https://ollama.com)) – the *Assist* tab: describe a rough idea,
+  attach reference images, and a language model asks about anything unclear, then writes detailed values for the chosen
+  workflow (prompt, lyrics, size …). One click fills the Generate form; *Refine prompt* on a result continues the same
+  conversation with the generated image attached. It only writes creative fields and leaves sampler settings alone.
+  Not a general chatbot – every conversation is about one workflow.
 * ⚡ **Live progress** via ComfyUI's websocket, batches of up to 50 runs, cancel / stop
 * 🌑 Quiet dark UI on an animated dot grid (follows the system light/dark setting; respects reduced motion)
 * 🐳 Single static binary, distroless image, runs as non-root; no database (JSON files on a volume)
@@ -96,6 +101,7 @@ installing models or custom nodes.
 | `FLOWBENCH_PROXY_KEY` | – | require this value in the `X-Flowbench-Key` header |
 | `FLOWBENCH_USER_HEADER` | – | header with the signed-in user's identity, e.g. `X-NetBird-User` (enables users) |
 | `FLOWBENCH_ADMINS` | – | comma-separated identities that are always admins |
+| `FLOWBENCH_OLLAMA_URL` | – | Ollama server for the prompt assistant, e.g. `http://127.0.0.1:11434`; empty = no Assist tab. Models with vision see attached images, models with thinking can reason first |
 
 ### Data layout
 
@@ -105,6 +111,7 @@ installing models or custom nodes.
 /data/users.json                             known users and their admin flag
 /data/users/<user>/library/<id>.<ext|json>   a user's images (id = content hash), thumbnails, metadata
 /data/users/<user>/runs/<run>/run.json       values, status, outputs of a run
+/data/users/<user>/chats/<chat>.json         prompt assistant conversations (attachments stay in the library)
 /data/users/<user>/runs/<run>/prompt.json    the exact graph sent to ComfyUI
 /data/users/<user>/runs/<run>/out-1.png      results (copied from ComfyUI, so cleaning its output folder is fine)
 ```

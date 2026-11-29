@@ -243,6 +243,73 @@ main { flex: 1; min-height: 0; }
 .empty { color: var(--faint); text-align: center; padding: 48px 20px; grid-column: 1 / -1; }
 #gallery-empty { flex: 1; margin: 0; display: flex; align-items: center; justify-content: center; }
 
+/* ---------- prompt chat ---------- */
+#view-chat.active { gap: 16px; padding: 16px; }
+.chat-side { width: 260px; }
+.chat-side .panel-head { padding: 16px; }
+.chat-side .panel-head button { width: 100%; }
+.chat-list { flex: 1; overflow-y: auto; padding: 0 8px 12px; display: flex; flex-direction: column; gap: 2px; }
+.chat-empty-list { padding: 8px 10px; font-size: 13px; }
+.chat-item { position: relative; padding: 9px 34px 9px 10px; border-radius: var(--r); cursor: pointer; border: 1px solid transparent; }
+.chat-item:hover { background: var(--fill-hi); }
+.chat-item.active { background: var(--fill-hi); border-color: var(--line); }
+.chat-item .t { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-item .s { font: 11px var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+.chat-item .x { position: absolute; top: 7px; right: 4px; padding: 2px 8px; opacity: 0; }
+.chat-item:hover .x, .chat-item .x:focus-visible { opacity: 1; }
+.chat-main { flex: 1; width: auto; min-width: 0; }
+.chat-head { display: flex; gap: 14px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.chat-opt { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); min-width: 0; flex: 1 1 220px; max-width: 380px; }
+.chat-opt select { padding: 6px 30px 6px 10px; font-size: 13px; min-width: 0; }
+.chat-think { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.chat-log { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+.chat-intro { margin: auto; max-width: 520px; text-align: center; padding: 30px 10px; }
+.chat-intro h3 { margin: 0 0 8px; font-size: 18px; font-weight: 600; letter-spacing: -.01em; }
+.chat-intro p { margin: 0; font-size: 13.5px; }
+.msg { max-width: min(760px, 92%); display: flex; flex-direction: column; gap: 8px; }
+.msg.user { align-self: flex-end; align-items: flex-end; }
+.msg.user .bubble { background: var(--fill-hi); border: 1px solid var(--line); border-radius: 14px 14px 4px 14px; padding: 9px 13px;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.bot { align-self: flex-start; width: min(760px, 92%); }
+.msg-files { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.chat-file { position: relative; width: 64px; height: 64px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line);
+  background: var(--fill); padding: 0; flex: none; }
+.chat-file img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.chat-file .lib-audio .fmt { font-size: 9.5px; }
+.chat-file .x { position: absolute; top: 3px; right: 3px; width: 18px; height: 18px; border-radius: 50%; padding: 0; line-height: 16px;
+  font-size: 11px; background: rgba(8,9,10,.7); color: #ededef; border: 1px solid rgba(255,255,255,.14); }
+.md { overflow-wrap: anywhere; }
+.md p { margin: 0 0 10px; }
+.md p:last-child { margin-bottom: 0; }
+.md ul, .md ol { margin: 0 0 10px; padding-left: 22px; }
+.md li { margin: 3px 0; }
+.md h4 { margin: 12px 0 6px; font-size: 13.5px; font-weight: 600; }
+.md pre { background: var(--fill); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; overflow-x: auto;
+  font: 12.5px/1.5 var(--mono); white-space: pre-wrap; margin: 0 0 10px; }
+.md pre code { background: none; padding: 0; }
+.thinking { font-size: 12.5px; color: var(--faint); }
+.thinking summary { cursor: pointer; list-style: none; color: var(--faint); }
+.thinking summary::before { content: "→ "; }
+.thinking[open] summary::before { content: "↓ "; }
+.think-text { white-space: pre-wrap; margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--line); max-height: 320px; overflow-y: auto; }
+.msg.live .thinking[open] summary, .typing { animation: pulse 1.6s ease-in-out infinite; }
+.msg-meta { font: 10.5px var(--mono); color: var(--faint); letter-spacing: .03em; }
+.values { border: 1px solid var(--line-hi); border-radius: 12px; background: var(--fill); padding: 10px 12px; margin: 0 0 10px; }
+.values-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.values-head strong { font-size: 13px; font-weight: 600; }
+.values-head .primary { padding: 6px 14px; }
+.values .kv tr:last-child td { border-bottom: 0; }
+.values .kv tr.unknown td { opacity: .45; text-decoration: line-through; }
+.values.writing pre { max-height: 160px; overflow: hidden; opacity: .6; }
+.chat-compose { border-top: 1px solid var(--line); padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; transition: background .15s; }
+.chat-compose.drag { background: var(--fill-hi); }
+.chat-compose textarea { min-height: 64px; max-height: 260px; }
+.chat-files { display: flex; gap: 6px; flex-wrap: wrap; }
+.chat-files:empty { display: none; }
+.chat-actions { display: flex; align-items: center; gap: 10px; }
+.chat-hint { font-size: 12px; }
+#chat-send { min-width: 96px; }
+
 /* ---------- library & workflows ---------- */
 .lib-head, .wf-head { display: flex; gap: 16px; flex-wrap: wrap; align-items: stretch; }
 .drop { border-radius: var(--r-card); border-style: dashed; border-color: var(--line-hi); padding: 18px 20px; flex: 1; min-width: 280px;
@@ -367,6 +434,11 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); -webkit
   #wf-form { overflow: visible; }
   .gallery { overflow: visible; }
   .detail { grid-template-columns: 1fr; }
+  #view-chat.active { padding: 12px; gap: 12px; }
+  .chat-side { max-height: 220px; }
+  .chat-side .panel-head { padding: 12px; }
+  .chat-main { overflow: hidden; min-height: 70vh; }
+  .msg, .msg.bot { max-width: 100%; width: 100%; }
   .top { margin: 10px 12px 0; gap: 10px; }
   .status { margin-left: 0; width: 100%; justify-content: space-between; min-width: 0; }
   .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

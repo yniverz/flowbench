@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yniverz/flowbench/internal/comfy"
+	"github.com/yniverz/flowbench/internal/ollama"
 	"github.com/yniverz/flowbench/internal/server"
 	"github.com/yniverz/flowbench/internal/store"
 )
@@ -39,6 +40,7 @@ Environment:
   FLOWBENCH_USER_HEADER  header with the signed-in user's identity from the auth proxy, e.g. X-NetBird-User
                          (enables users; needs FLOWBENCH_PROXY_KEY)
   FLOWBENCH_ADMINS       comma-separated identities that are always admins (the first one gets old data)
+  FLOWBENCH_OLLAMA_URL   Ollama server for the prompt chat, e.g. http://127.0.0.1:11434 (empty = no Chat tab)
 
 See https://github.com/yniverz/flowbench`
 
@@ -112,12 +114,19 @@ func run() error {
 	if userHeader != "" && len(admins) == 0 {
 		slog.Warn("multi-user mode without FLOWBENCH_ADMINS: nobody can manage workflows")
 	}
+	var oc *ollama.Client
+	if u := strings.TrimSpace(os.Getenv("FLOWBENCH_OLLAMA_URL")); u != "" {
+		if oc, err = ollama.New(u); err != nil {
+			return err
+		}
+	}
 	srv := server.New(server.Config{
 		Title:      env("FLOWBENCH_TITLE", "flowbench"),
 		ProxyKey:   proxyKey,
 		Version:    version,
 		UserHeader: userHeader,
 		Admins:     admins,
+		Ollama:     oc,
 	}, c, st)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

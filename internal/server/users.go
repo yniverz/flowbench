@@ -15,7 +15,7 @@ import (
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	id := identityFrom(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": id.ID, "email": id.Email, "admin": id.Admin, "env_admin": id.EnvAdmin, "multi_user": s.cfg.UserHeader != "",
+		"id": id.ID, "email": id.Email, "admin": id.Admin, "env_admin": id.EnvAdmin, "multi_user": s.cfg.UserHeader != "", "chat": s.cfg.Ollama != nil,
 	})
 }
 
@@ -37,6 +37,7 @@ type userSummary struct {
 	LastRun    *time.Time     `json:"last_run,omitempty"`
 	Library    int            `json:"library"` // uploaded/saved images
 	DiskBytes  int64          `json:"disk_bytes"`
+	Chats      int            `json:"chats"`     // number of prompt chats (never their content)
 	Workflows  map[string]int `json:"workflows"` // runs per workflow
 }
 
@@ -78,6 +79,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 				sum.AvgSeconds = sum.GenSeconds / float64(sum.Done)
 			}
 			sum.Library = len(data.Library.List())
+			sum.Chats = data.Chats.Count()
 			sum.DiskBytes = data.DiskUsage()
 		}
 		out = append(out, sum)

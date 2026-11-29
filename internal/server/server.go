@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yniverz/flowbench/internal/comfy"
+	"github.com/yniverz/flowbench/internal/ollama"
 	"github.com/yniverz/flowbench/internal/store"
 	"github.com/yniverz/flowbench/internal/workflow"
 )
@@ -36,6 +37,7 @@ type Config struct {
 	// e.g. X-NetBird-User. Empty = single-user mode. Only trusted together with ProxyKey.
 	UserHeader string
 	Admins     map[string]bool // normalized identities that are always admins (FLOWBENCH_ADMINS)
+	Ollama     *ollama.Client  // prompt chat; nil = off (FLOWBENCH_OLLAMA_URL)
 }
 
 // Server wires store, ComfyUI client and HTTP handlers.
@@ -96,6 +98,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancelRun)
 	mux.HandleFunc("POST /api/runs/{id}/outputs/{n}/library", s.outputToLibrary)
 	mux.HandleFunc("GET /files/runs/{id}/{file}", s.runFile)
+
+	mux.HandleFunc("GET /api/chat/models", s.chatModels)
+	mux.HandleFunc("GET /api/chats", s.listChats)
+	mux.HandleFunc("POST /api/chats", s.createChat)
+	mux.HandleFunc("GET /api/chats/{id}", s.getChat)
+	mux.HandleFunc("PATCH /api/chats/{id}", s.updateChat)
+	mux.HandleFunc("DELETE /api/chats/{id}", s.deleteChat)
+	mux.HandleFunc("POST /api/chats/{id}/messages", s.chatSend)
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {

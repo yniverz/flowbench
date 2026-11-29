@@ -19,6 +19,7 @@ import (
 //	users.json            known users, roles, first/last seen
 //	users/<id>/library/   a user's images – private
 //	users/<id>/runs/      a user's runs and results – private
+//	users/<id>/chats/     a user's prompt chats – private
 type Store struct {
 	WorkflowDir string
 	Users       *Registry
@@ -35,6 +36,7 @@ type UserData struct {
 	Dir     string
 	Library *Library
 	Runs    *Runs
+	Chats   *Chats
 }
 
 // Open creates the layout below dataDir if needed. workflowDir may live elsewhere (e.g. a read-only mount).
@@ -123,12 +125,16 @@ func (s *Store) User(id string) (*UserData, error) {
 	if err != nil {
 		return nil, err
 	}
+	chats, err := openChats(filepath.Join(dir, "chats"))
+	if err != nil {
+		return nil, err
+	}
 	runs.OnChange = func(r Run) {
 		if s.OnRun != nil {
 			s.OnRun(id, r)
 		}
 	}
-	u := &UserData{ID: id, Dir: dir, Library: lib, Runs: runs}
+	u := &UserData{ID: id, Dir: dir, Library: lib, Runs: runs, Chats: chats}
 	s.userData[id] = u
 	return u, nil
 }

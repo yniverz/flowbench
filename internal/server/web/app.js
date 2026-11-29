@@ -80,7 +80,7 @@ const S = {
   sel: new Set(),      // selected run ids (compare)
   forms: store.get("forms", {}), // workflow -> {values, random, images}
   modalRun: null,
-  me: { id: "", email: "", admin: false, multi_user: false },
+  me: { id: "", email: "", admin: false, multi_user: false, chat: false },
 };
 
 function formState(name) {
@@ -104,6 +104,7 @@ function applyRole() {
   const me = S.me;
   $('.tabs button[data-view="workflows"]').hidden = !me.admin;
   $('.tabs button[data-view="users"]').hidden = !(me.admin && me.multi_user);
+  $('.tabs button[data-view="chat"]').hidden = !me.chat;
   const badge = $("#me");
   if (me.multi_user && me.email) {
     badge.hidden = false;
@@ -121,7 +122,7 @@ async function loadUsers() {
   try { users = await api("GET", "/api/users"); } catch (e) { box.replaceChildren(el("p", { class: "empty" }, e.message)); return; }
   if (!users.length) { box.replaceChildren(el("p", { class: "empty" }, "Nobody has signed in yet.")); return; }
   box.replaceChildren(el("div", { class: "card users-card" }, el("table", { class: "users-table" },
-    el("tr", {}, ["User", "Role", "Last seen", "Runs", "Generation time", "Avg", "Images", "Library", "Disk", ""].map((h) => el("th", {}, h))),
+    el("tr", {}, ["User", "Role", "Last seen", "Runs", "Generation time", "Avg", "Images", "Library", "Chats", "Disk", ""].map((h) => el("th", {}, h))),
     users.map((u) => {
       const isMe = u.id === S.me.id;
       const role = u.env_admin ? el("span", { class: "tag", title: "Admin through FLOWBENCH_ADMINS (stack setting)" }, "admin · fixed")
@@ -138,6 +139,7 @@ async function loadUsers() {
         el("td", { class: "num" }, u.avg_seconds ? fmtSecs(u.avg_seconds) : "–"),
         el("td", { class: "num" }, String(u.images)),
         el("td", { class: "num" }, String(u.library)),
+        el("td", { class: "num" }, String(u.chats || 0)),
         el("td", { class: "num" }, fmtBytes(u.disk_bytes)),
         el("td", {}, u.runs ? el("button", { class: "small", onclick: () => openUserRuns(u) }, "Activity") : ""));
     }))));
@@ -203,6 +205,7 @@ async function loadWorkflows(refresh) {
   if (S.wf) sel.value = S.wf;
   renderForm();
   if ($("#view-workflows").classList.contains("active")) renderWorkflowList();
+  if (S.me.chat) fillChatWf();
 }
 $("#wf-select").addEventListener("change", (e) => { S.wf = e.target.value; store.set("wf", S.wf); renderForm(); renderGallery(); });
 // deactivated workflows are only listed for admins (Workflows page) and never offered for runs
@@ -335,6 +338,12 @@ async function submitRun(workflow, values, random, images, count) {
   try {
     const res = await api("POST", "/api/runs", { workflow, values, random, images, count });
     res.runs.forEach(upsertRun);
+    const chat = formState(workflow).chat;
+    if (chat) {
+      const links = store.get("runChat", {});
+      res.runs.forEach((r) => { links[r.id] = chat; });
+      store.set("runChat", Object.fromEntries(Object.entries(links).slice(-1000)));
+    }
     renderGallery();
   } catch (e) {
     (e.data && e.data.runs || []).forEach(upsertRun);
@@ -602,6 +611,7 @@ function openRun(id) {
       el("button", { disabled: !wfExists, onclick: () => rerun(r, true) }, "Run with new seed"),
       el("button", { disabled: !o() || !isFileKind(o().kind), onclick: () => useAsInput(r, cur) }, "Use as input…"),
       el("button", { disabled: !o() || !isFileKind(o().kind), onclick: () => outputToLibrary(r, cur) }, "Add to library"),
+      S.me.chat ? el("button", { title: "Improve the prompt with the assistant (Assist tab) – the image and the values used go along", onclick: () => refineInChat(r, cur) }, "Refine prompt") : null,
       o() ? el("a", { class: "linkbtn", href: `/files/runs/${r.id}/${o().file}?download` }, "download") : null,
       el("a", { class: "linkbtn", href: `/files/runs/${r.id}/prompt.json` }, "prompt.json"),
       r.status === "running" || r.status === "queued" ? el("button", { onclick: () => cancelRun(r) }, "Cancel") : null,
@@ -803,26 +813,39 @@ $("#lib-move").addEventListener("click", async () => {
 });
 
 // file picker for a form slot (only library items of the slot's kind: image or audio)
-function openPicker(slotName, kind, onPick) {
-  let set = S.libSet;
-  const noun = kind === "audio" ? "audio file" : "image";
+function openPicker(slotName, kind, onPick, opts = {}) {
+  let set = opts.set !== undefined && S.library.some((i) => i.set === opts.set) ? opts.set : S.libSet;
+  const noun = kind === "audio" ? "audio file" : kind === "any" ? "file" : "image";
+  const ofKind = (im) => kind === "any" || itemKind(im) === kind;
+  const picked = new Set();
   const grid = el("div", { class: "picker-grid" });
   const chips = el("div", { class: "chips" });
   const render = () => {
     chips.replaceChildren(...setChips(set, (v) => { set = v; render(); }));
-    const items = libFiltered(set).filter((im) => itemKind(im) === kind);
-    grid.replaceChildren(...items.map((im) => el("button", { class: "thumb", title: im.name, onclick: () => { onPick(im); closeModal(); } },
+    const items = libFiltered(set).filter(ofKind);
+    grid.replaceChildren(...items.map((im) => el("button", { class: "thumb" + (picked.has(im.id) ? " sel" : ""), title: im.name,
+      onclick: (e) => {
+        onPick(im);
+        if (!opts.multi) { closeModal(); return; }
+        picked.add(im.id); e.currentTarget.classList.add("sel");
+      } },
       libVisual(im), el("div", { class: "cap" }, im.name))));
     if (!items.length) grid.append(el("p", { class: "muted" }, `No ${noun}s here yet – upload some above.`));
   };
-  const done = (added) => { const ok = added.filter((im) => itemKind(im) === kind); if (ok.length === 1) { onPick(ok[0]); closeModal(); } else render(); };
-  const file = el("input", { type: "file", accept: kind === "audio" ? "audio/*,.flac,.opus,.m4a" : "image/*", multiple: true, hidden: true,
+  const done = (added) => {
+    const ok = added.filter(ofKind);
+    if (opts.multi) { ok.forEach((im) => { onPick(im); picked.add(im.id); }); render(); return; }
+    if (ok.length === 1) { onPick(ok[0]); closeModal(); } else render();
+  };
+  const file = el("input", { type: "file", accept: kind === "audio" ? "audio/*,.flac,.opus,.m4a" : kind === "any" ? "image/*,audio/*,.flac,.opus,.m4a" : "image/*", multiple: true, hidden: true,
     onchange: async (e) => done(await uploadImages([...e.target.files], set)) });
   const drop = el("div", { class: "drop" }, el("strong", {}, `Drop ${noun}s`), " or ", el("label", { class: "link" }, "upload", file),
     el("span", { class: "muted" }, set && set !== "\u0000" ? ` into set "${set}"` : ""));
-  dropZone(drop, async (files) => done(await uploadImages(files.filter((f) => fileMatches(f, kind)), set)));
+  dropZone(drop, async (files) => done(await uploadImages(files.filter((f) => kind === "any" ? fileMatches(f, "image") || fileMatches(f, "audio") : fileMatches(f, kind)), set)));
   render();
-  openModal(`Pick an ${noun} for "${slotName}"`, el("div", {}, drop, el("div", { class: "row" }, chips), grid));
+  openModal(opts.multi ? `Attach files to ${slotName}` : `Pick an ${noun} for "${slotName}"`, el("div", {}, drop,
+    opts.multi ? el("p", { class: "muted" }, "Click every file you want to attach, then close this window.") : null,
+    el("div", { class: "row" }, chips), grid));
 }
 
 // ---------- workflows view ----------
@@ -936,6 +959,396 @@ async function editFields(name) {
     table, el("div", { class: "actions" }, save)));
 }
 
+// ---------- prompt chat ----------
+// A conversation with a local language model (Ollama) that asks what the user wants and then writes the form values
+// for the target workflow in a ```flowbench block; "Use in Generate" puts them into the form.
+const C = { models: [], list: [], cur: null, files: [], busy: false, abort: null, live: null };
+
+const chatModel = () => C.models.find((m) => m.name === $("#chat-model").value);
+const modelHas = (m, cap) => !!m && (m.capabilities || []).includes(cap);
+
+async function initChat() {
+  $('.tabs button[data-view="chat"]').hidden = false;
+  $("#chat-think").checked = store.get("chatThink", true);
+  await Promise.all([loadChatModels(), loadChatList()]);
+  fillChatWf();
+  const last = store.get("chat", "");
+  if (last && C.list.some((c) => c.id === last)) await openChat(last); else renderChatLog();
+}
+
+async function loadChatModels() {
+  try { C.models = await api("GET", "/api/chat/models"); } catch (e) { C.models = []; C.modelErr = e.message; }
+  const sel = $("#chat-model");
+  sel.replaceChildren(...C.models.map((m) => el("option", { value: m.name },
+    m.name + (modelHas(m, "vision") ? " · sees images" : ""))));
+  if (!C.models.length) sel.append(el("option", { value: "" }, C.modelErr ? "model server unreachable" : "no models installed"));
+  const want = store.get("chatModel", "");
+  const best = [...C.models].filter((m) => modelHas(m, "vision")).sort((a, b) => b.size - a.size)[0] || C.models[0];
+  sel.value = C.models.some((m) => m.name === want) ? want : best ? best.name : "";
+  chatHint();
+}
+
+function fillChatWf() {
+  const sel = $("#chat-wf");
+  const cur = sel.value || (C.cur && C.cur.workflow) || S.wf || "";
+  sel.replaceChildren(...activeWfs().map((w) => el("option", { value: w.name }, w.name)));
+  if (!sel.options.length) sel.append(el("option", { value: "" }, "no workflows available"));
+  if (C.cur && C.cur.workflow && !runnableWf(C.cur.workflow)) sel.append(el("option", { value: C.cur.workflow }, C.cur.workflow + " (not available)"));
+  sel.value = [...sel.options].some((o) => o.value === cur) ? cur : sel.options[0].value;
+}
+
+function chatHint() {
+  const m = chatModel();
+  $("#chat-think").parentElement.hidden = !modelHas(m, "thinking");
+  const parts = [];
+  if (m && !modelHas(m, "vision")) parts.push("this model can't see images");
+  if (C.files.some((id) => { const im = libItem(id); return im && itemKind(im) === "audio"; })) parts.push("songs: the model only sees the file name – say what you like about them");
+  if (!runnableWf($("#chat-wf").value)) parts.push("pick an available workflow");
+  $("#chat-hint").textContent = parts.join(" · ");
+  $("#chat-send").disabled = C.busy || !m || !runnableWf($("#chat-wf").value);
+}
+
+async function loadChatList() {
+  try { C.list = await api("GET", "/api/chats"); } catch (e) { C.list = []; }
+  renderChatList();
+}
+
+function renderChatList() {
+  const box = $("#chat-list");
+  if (!C.list.length) { box.replaceChildren(el("p", { class: "muted chat-empty-list" }, "Nothing yet.")); return; }
+  box.replaceChildren(...C.list.map((c) => el("div", { class: "chat-item" + (C.cur && C.cur.id === c.id ? " active" : ""), onclick: () => openChat(c.id) },
+    el("div", { class: "t" }, c.title || "New idea"),
+    el("div", { class: "s" }, [ago(c.updated), c.workflow].filter(Boolean).join(" · ")),
+    el("button", { class: "x ghost small", title: "Delete", onclick: (e) => { e.stopPropagation(); deleteChat(c); } }, "×"))));
+}
+
+async function openChat(id) {
+  if (C.busy) return;
+  try { C.cur = await api("GET", `/api/chats/${id}`); } catch (e) { toast(e.message, true); return; }
+  store.set("chat", id);
+  if (C.cur.model && C.models.some((m) => m.name === C.cur.model)) $("#chat-model").value = C.cur.model;
+  $("#chat-wf").value = "";
+  fillChatWf();
+  $("#chat-wf").value = [...$("#chat-wf").options].some((o) => o.value === C.cur.workflow) ? C.cur.workflow : "";
+  chatHint();
+  renderChatList();
+  renderChatLog(true);
+}
+
+async function newChat(workflow, draft, files) {
+  if (C.busy) return;
+  C.cur = null;
+  store.set("chat", "");
+  fillChatWf();
+  if (workflow && [...$("#chat-wf").options].some((o) => o.value === workflow)) $("#chat-wf").value = workflow;
+  chatHint();
+  C.files = files || [];
+  $("#chat-input").value = draft || "";
+  renderChatFiles();
+  renderChatList();
+  renderChatLog();
+  $("#chat-input").focus();
+}
+
+async function deleteChat(c) {
+  if (!confirm(`Delete "${c.title || "New idea"}"? Attached files stay in the library.`)) return;
+  try { await api("DELETE", `/api/chats/${c.id}`); } catch (e) { toast(e.message, true); return; }
+  if (C.cur && C.cur.id === c.id) { C.cur = null; store.set("chat", ""); renderChatLog(); }
+  loadChatList();
+}
+
+function renderChatFiles() {
+  $("#chat-files").replaceChildren(...C.files.map((id) => {
+    const im = libItem(id);
+    if (!im) return null;
+    return el("div", { class: "chat-file", title: im.name }, libVisual(im),
+      el("button", { type: "button", class: "x", title: "Remove", onclick: () => { C.files = C.files.filter((x) => x !== id); renderChatFiles(); } }, "×"));
+  }));
+  chatHint();
+}
+
+function addChatFiles(items) {
+  for (const im of items) if (im && !C.files.includes(im.id)) C.files.push(im.id);
+  renderChatFiles();
+}
+
+// ---- rendering ----
+function renderChatLog(scroll) {
+  const log = $("#chat-log");
+  const msgs = (C.cur && C.cur.messages) || [];
+  if (!msgs.length && !C.live) {
+    log.replaceChildren(el("div", { class: "chat-intro" },
+      el("h3", {}, "What do you want to make?"),
+      el("p", { class: "muted" }, "Describe your idea in a few words and attach reference images. The assistant asks about anything unclear, then writes detailed values (prompt, lyrics, sizes …) for the workflow picked above – one click puts them into the Generate form. After generating, use \"Refine prompt\" on a result to continue here with the image attached."),
+      C.modelErr ? el("div", { class: "note err" }, "The language model server is unreachable: " + C.modelErr) : null));
+    return;
+  }
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.replaceChildren(...msgs.map((m, i) => msgView(m, i)), C.live ? msgView(C.live, -1) : null);
+  if (scroll || nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+function msgView(m, i) {
+  if (m.role === "user") {
+    return el("div", { class: "msg user" },
+      (m.files || []).length ? el("div", { class: "msg-files" }, m.files.map((id) => {
+        const im = libItem(id);
+        return im ? el("button", { type: "button", class: "chat-file", title: im.name, onclick: () => openLightbox(im) }, libVisual(im))
+          : el("span", { class: "muted" }, "(deleted file)");
+      })) : null,
+      m.content ? el("div", { class: "bubble" }, m.content) : null);
+  }
+  const live = i === -1;
+  const box = el("div", { class: "msg bot" + (live ? " live" : "") });
+  if (m.thinking) {
+    const d = el("details", { class: "thinking" }, el("summary", {}, live && !m.content ? "Thinking…" : "Thought process"),
+      el("div", { class: "think-text" }, m.thinking));
+    if (live && !m.content) d.open = true;
+    box.append(d);
+  } else if (live && !m.content) {
+    box.append(el("div", { class: "muted typing" }, "Writing…"));
+  }
+  if (m.content) box.append(el("div", { class: "md" }, md(m.content, live)));
+  if (m.error) box.append(el("div", { class: "note " + (m.error === "stopped" ? "warn" : "err") }, m.error === "stopped" ? "Stopped." : m.error));
+  if (!live && m.model) box.append(el("div", { class: "msg-meta" }, m.model));
+  const isLast = C.cur && i === C.cur.messages.length - 1;
+  if (!live && isLast && m.error && m.error !== "stopped") box.append(el("button", { class: "small", onclick: () => sendChat(true) }, "Try again"));
+  return box;
+}
+
+// md renders a small, safe subset of Markdown (paragraphs, lists, headings, code, bold) without innerHTML.
+function md(text, live) {
+  const out = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i];
+    const fence = line.match(/^\s*```\s*([\w-]*)\s*$/);
+    if (fence) {
+      const body = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) body.push(lines[i++]);
+      const closed = i < lines.length;
+      i++;
+      out.push(codeBlock(fence[1].toLowerCase(), body.join("\n"), closed || !live));
+      continue;
+    }
+    const h = line.match(/^\s*#{1,6}\s+(.*)$/);
+    if (h) { out.push(el("h4", {}, inline(h[1]))); i++; continue; }
+    if (/^\s*([-*•]|\d+[.)])\s+/.test(line)) {
+      const ordered = /^\s*\d/.test(line);
+      const list = el(ordered ? "ol" : "ul");
+      while (i < lines.length && /^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) {
+        list.append(el("li", {}, inline(lines[i].replace(/^\s*([-*•]|\d+[.)])\s+/, ""))));
+        i++;
+      }
+      out.push(list);
+      continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^\s*#{1,6}\s/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) para.push(lines[i++]);
+    const p = el("p");
+    para.forEach((l, k) => { if (k) p.append(el("br")); p.append(...inline(l)); });
+    out.push(p);
+  }
+  return out;
+}
+
+function inline(s) {
+  return s.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).filter(Boolean).map((part) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2 ? el("code", {}, part.slice(1, -1))
+      : part.startsWith("**") && part.endsWith("**") && part.length > 4 ? el("strong", {}, part.slice(2, -2))
+      : document.createTextNode(part));
+}
+
+function parseValues(body) {
+  for (const t of [body, body.replace(/,\s*([}\]])/g, "$1")]) {
+    try { const v = JSON.parse(t); if (v && typeof v === "object" && !Array.isArray(v)) return v; } catch { /* try next */ }
+  }
+  return null;
+}
+
+function codeBlock(lang, body, complete) {
+  const values = lang === "flowbench" || lang === "json" ? parseValues(body) : null;
+  if (lang === "flowbench" && !complete) return el("div", { class: "values writing" }, el("div", { class: "muted" }, "Writing the values…"), el("pre", {}, body));
+  if (values && (lang === "flowbench" || Object.keys(values).some((k) => (runnableWf($("#chat-wf").value) || { inputs: [] }).inputs.some((i) => i.name === k)))) return valuesCard(values);
+  return el("pre", {}, el("code", {}, body));
+}
+
+function valuesCard(values) {
+  const wf = runnableWf($("#chat-wf").value);
+  const rows = Object.entries(values).map(([k, v]) => {
+    const known = !wf || wf.inputs.some((i) => i.name === k && !isFileKind(i.kind));
+    const long = typeof v === "string" && v.length > 50;
+    return el("tr", { class: known ? "" : "unknown", title: known ? "" : "not a field of this workflow – ignored" },
+      el("td", {}, k), el("td", { class: long ? "long" : "" }, typeof v === "string" ? v : JSON.stringify(v)));
+  });
+  return el("div", { class: "values" },
+    el("div", { class: "values-head" }, el("strong", {}, wf ? `Values for ${wf.name}` : "Values"),
+      el("span", { class: "spacer" }),
+      el("button", { class: "small ghost", onclick: () => { navigator.clipboard.writeText(JSON.stringify(values, null, 2)).then(() => toast("Copied"), () => toast("Copy failed", true)); } }, "Copy"),
+      el("button", { class: "small primary", disabled: !wf, title: wf ? "Fill the Generate form with these values" : "Pick a workflow above first", onclick: () => useValues(values) }, "Use in Generate")),
+    el("table", { class: "kv" }, rows));
+}
+
+// useValues fills the target workflow's form with the values and the chat's attached files.
+function useValues(values) {
+  const wf = runnableWf($("#chat-wf").value);
+  if (!wf) { toast("Pick a workflow above first", true); return; }
+  const fs = formState(wf.name);
+  const filled = [], skipped = [];
+  for (const inp of wf.inputs) {
+    if (isFileKind(inp.kind) || inp.kind === "seed" || !(inp.name in values)) continue;
+    let v = values[inp.name];
+    if (inp.kind === "int" || inp.kind === "float") {
+      v = Number(v);
+      if (!isFinite(v)) { skipped.push(inp.name); continue; }
+      if (inp.kind === "int") v = Math.round(v);
+      if (inp.min !== undefined) v = Math.max(inp.min, v);
+      if (inp.max !== undefined) v = Math.min(inp.max, v);
+    } else if (inp.kind === "bool") v = v === true || v === "true";
+    else if (inp.kind === "select") {
+      if (!(inp.options || []).includes(String(v))) { skipped.push(inp.name); continue; }
+      v = String(v);
+    } else v = typeof v === "string" ? v : JSON.stringify(v);
+    fs.values[inp.name] = v;
+    filled.push(inp.name);
+  }
+  // attached files go into the file inputs of the same kind, in the order they were attached
+  const files = [];
+  for (const m of (C.cur && C.cur.messages) || []) for (const id of m.files || []) if (libItem(id) && !files.includes(id)) files.push(id);
+  for (const kind of ["image", "audio"]) {
+    const ids = files.filter((id) => itemKind(libItem(id)) === kind);
+    wf.inputs.filter((i) => i.kind === kind).forEach((inp, k) => { if (ids[k]) { fs.images[inp.name] = ids[k]; filled.push(inp.name); } });
+  }
+  if (C.cur) fs.chat = C.cur.id; // runs from this form can be refined in the same chat
+  saveForms();
+  S.wf = wf.name;
+  store.set("wf", S.wf);
+  $("#wf-select").value = S.wf;
+  showView("generate");
+  renderForm();
+  toast(`Filled ${filled.join(", ") || "nothing"}${skipped.length ? ` · skipped ${skipped.join(", ")} (invalid)` : ""} – review and press Run`, !filled.length);
+}
+
+// ---- sending ----
+async function sendChat(retry) {
+  if (C.busy) return;
+  const m = chatModel();
+  if (!m) { toast("No model available", true); return; }
+  const content = retry ? "" : $("#chat-input").value.trim();
+  const files = retry ? [] : [...C.files];
+  if (!retry && !content && !files.length) return;
+  const workflow = $("#chat-wf").value;
+  if (!C.cur) {
+    try { C.cur = await api("POST", "/api/chats", { model: m.name, workflow }); } catch (e) { toast(e.message, true); return; }
+    store.set("chat", C.cur.id);
+  }
+  if (retry) C.cur.messages = C.cur.messages.filter((x, i, a) => !(i === a.length - 1 && x.role === "assistant"));
+  C.busy = true;
+  C.abort = new AbortController();
+  C.live = { role: "assistant", content: "", thinking: "" };
+  $("#chat-stop").hidden = false;
+  chatHint();
+  if (!retry) {
+    C.cur.messages.push({ role: "user", content, files });
+    $("#chat-input").value = "";
+    C.files = [];
+    renderChatFiles();
+  }
+  renderChatLog(true);
+  let frame = 0;
+  const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; renderChatLog(); }); };
+  try {
+    const res = await fetch(`/api/chats/${C.cur.id}/messages`, {
+      method: "POST", signal: C.abort.signal,
+      headers: { "X-Flowbench": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ content, files, model: m.name, workflow, think: $("#chat-think").checked }),
+    });
+    if (!res.ok) { let d = null; try { d = await res.json(); } catch { /* */ } throw new Error((d && d.error) || res.statusText); }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === "thinking") C.live.thinking += ev.text;
+        else if (ev.type === "content") C.live.content += ev.text;
+        else if (ev.type === "error") toast(ev.error, true);
+        redraw();
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") toast(e.message, true);
+  }
+  // the server saved the message (also a partial or failed one); show what it stored
+  C.busy = false; C.abort = null; C.live = null;
+  $("#chat-stop").hidden = true;
+  try { C.cur = await api("GET", `/api/chats/${C.cur.id}`); } catch { /* keep local */ }
+  chatHint();
+  renderChatLog(true);
+  loadChatList();
+}
+
+$("#chat-send").addEventListener("click", () => sendChat(false));
+$("#chat-stop").addEventListener("click", () => { if (C.abort) C.abort.abort(); });
+$("#chat-new").addEventListener("click", () => newChat(S.wf || $("#chat-wf").value));
+$("#chat-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(false); }
+});
+$("#chat-input").addEventListener("paste", async (e) => {
+  const files = [...(e.clipboardData && e.clipboardData.files) || []].filter((f) => fileMatches(f, "image"));
+  if (!files.length) return;
+  e.preventDefault();
+  addChatFiles(await uploadImages(files, "chat"));
+});
+dropZone($("#chat-compose"), async (files) => addChatFiles(await uploadImages(files.filter((f) => fileMatches(f, "image")), "chat")));
+$("#chat-attach").addEventListener("click", () => openPicker("this idea", "image", (im) => addChatFiles([im]), { multi: true, set: "chat" }));
+$("#chat-model").addEventListener("change", () => {
+  store.set("chatModel", $("#chat-model").value);
+  chatHint();
+  if (C.cur && !C.busy) api("PATCH", `/api/chats/${C.cur.id}`, { model: $("#chat-model").value }).catch(() => {});
+});
+$("#chat-wf").addEventListener("change", () => {
+  chatHint();
+  if (C.cur && !C.busy) api("PATCH", `/api/chats/${C.cur.id}`, { workflow: $("#chat-wf").value }).then((c) => { C.cur.workflow = c.workflow; renderChatLog(); loadChatList(); }).catch(() => {});
+  else renderChatLog();
+});
+$("#chat-think").addEventListener("change", () => store.set("chatThink", $("#chat-think").checked));
+
+// refineInChat talks about a result with the prompt assistant: in the chat that wrote its values if there is one,
+// else in a new chat. A generated image goes along (the models can see images, not hear songs), plus the values used.
+async function refineInChat(r, n) {
+  const o = (r.outputs || [])[n];
+  let im = null;
+  if (o && o.kind === "image") {
+    try { im = await api("POST", `/api/runs/${r.id}/outputs/${n}/library`, { set: "chat" }); await loadLibrary(); } catch (e) { toast(e.message, true); }
+  }
+  const vals = Object.entries(r.values || {}).filter(([k]) => !/seed/i.test(k)).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+  const chatId = store.get("runChat", {})[r.id];
+  closeModal();
+  showView("chat");
+  if (chatId && C.list.some((c) => c.id === chatId)) {
+    await openChat(chatId);
+    if (runnableWf(r.workflow)) $("#chat-wf").value = r.workflow;
+    C.files = im ? [im.id] : [];
+    renderChatFiles();
+    $("#chat-input").value = `Here is the result${im ? " (attached)" : ""}. It was made with these values (I may have edited them):\n${vals}\n\nWhat I'd like to change: `;
+  } else {
+    await newChat(r.workflow, `This is a result of "${r.workflow}"${im ? " (attached)" : ""} made with:\n${vals}\n\nWhat I'd like to change: `, im ? [im.id] : []);
+  }
+  const ta = $("#chat-input");
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
 // ---------- live events ----------
 function connectEvents() {
   const es = new EventSource("/api/events");
@@ -962,11 +1375,12 @@ function connectEvents() {
     return;
   }
   applyRole();
-  const allowed = (v) => v === "generate" || v === "library" || (S.me.admin && (v === "workflows" || (v === "users" && S.me.multi_user)));
+  const allowed = (v) => v === "generate" || v === "library" || (v === "chat" && S.me.chat) || (S.me.admin && (v === "workflows" || (v === "users" && S.me.multi_user)));
   const startView = allowed(store.get("view", "generate")) ? store.get("view", "generate") : "generate";
   showView(startView); // right away, so the remembered tab doesn't flash in late
   await Promise.all([loadLibrary(), loadWorkflows(), loadRuns()]);
   renderForm();
+  if (S.me.chat) await initChat();
   showView(startView);
   refreshStatus();
   setInterval(refreshStatus, 15000);
