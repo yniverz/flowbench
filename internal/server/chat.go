@@ -42,7 +42,12 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("the language model server is unreachable: %w", err))
 		return
 	}
-	writeJSON(w, http.StatusOK, ms)
+	out := make([]ollama.Model, len(ms))
+	for i, m := range ms {
+		m.Default = m.Name == s.cfg.ChatModel
+		out[i] = m
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // chatStatus reports the Ollama server's loaded models and their memory (no prompts or chats of anyone).

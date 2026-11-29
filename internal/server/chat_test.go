@@ -80,7 +80,7 @@ func TestChat(t *testing.T) {
 	}
 	c, _ := comfy.New("http://127.0.0.1:1")
 	oc, _ := ollama.New(fo.URL)
-	s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Admins: map[string]bool{"boss@example.com": true}, Ollama: oc}, c, st)
+	s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Admins: map[string]bool{"boss@example.com": true}, Ollama: oc, ChatModel: "blind:3b"}, c, st)
 	h := s.Handler()
 	if err := st.WriteWorkflow("w", []byte(`{"1": {"class_type": "CLIPTextEncode", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}}}`)); err != nil {
 		t.Fatal(err)
@@ -88,7 +88,7 @@ func TestChat(t *testing.T) {
 
 	var models []ollama.Model
 	json.Unmarshal(call(t, h, "GET", "/api/chat/models", "alice@example.com", nil, "").Body.Bytes(), &models)
-	if len(models) != 2 || models[0].Name != "blind:3b" || !models[1].Has("vision") {
+	if len(models) != 2 || models[0].Name != "blind:3b" || !models[1].Has("vision") || !models[0].Default || models[1].Default {
 		t.Fatalf("models: %+v", models)
 	}
 	var ost ollama.Status

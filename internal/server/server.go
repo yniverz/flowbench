@@ -38,6 +38,7 @@ type Config struct {
 	UserHeader string
 	Admins     map[string]bool // normalized identities that are always admins (FLOWBENCH_ADMINS)
 	Ollama     *ollama.Client  // prompt chat; nil = off (FLOWBENCH_OLLAMA_URL)
+	ChatModel  string          // default model of the prompt chat (FLOWBENCH_OLLAMA_MODEL); empty = largest one that sees images
 }
 
 // Server wires store, ComfyUI client and HTTP handlers.

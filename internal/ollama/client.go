@@ -46,6 +46,7 @@ type Model struct {
 	Size         int64    `json:"size"`
 	Params       string   `json:"params,omitempty"`
 	Capabilities []string `json:"capabilities"`
+	Default      bool     `json:"default,omitempty"` // the configured default model (FLOWBENCH_OLLAMA_MODEL)
 }
 
 // Has reports whether the model has a capability ("vision", "thinking", "tools", "completion").

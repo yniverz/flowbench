@@ -13,6 +13,7 @@ services:
       # FLOWBENCH_USER_HEADER: X-NetBird-User
       # FLOWBENCH_ADMINS: you@example.com
       # FLOWBENCH_OLLAMA_URL: http://ollama:11434   # optional: prompt assistant (Assist tab)
+      # FLOWBENCH_OLLAMA_MODEL: qwen3:8b              # optional: its default model
     volumes:
       - data:/data
 

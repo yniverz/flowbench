@@ -103,6 +103,7 @@ installing models or custom nodes.
 | `FLOWBENCH_PROXY_KEY` | – | require this value in the `X-Flowbench-Key` header |
 | `FLOWBENCH_USER_HEADER` | – | header with the signed-in user's identity, e.g. `X-NetBird-User` (enables users) |
 | `FLOWBENCH_ADMINS` | – | comma-separated identities that are always admins |
+| `FLOWBENCH_OLLAMA_MODEL` | – | default model for the Assist tab (a model picked in the browser wins); empty = the largest model that can see images |
 | `FLOWBENCH_OLLAMA_URL` | – | Ollama server for the prompt assistant, e.g. `http://127.0.0.1:11434`; empty = no Assist tab. Models with vision see attached images, models with thinking can reason first |
 
 ### Data layout

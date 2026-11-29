@@ -1125,7 +1125,8 @@ async function loadChatModels() {
     m.name + (modelHas(m, "vision") ? " · sees images" : ""))));
   if (!C.models.length) sel.append(el("option", { value: "" }, C.modelErr ? "model server unreachable" : "no models installed"));
   const want = store.get("chatModel", "");
-  const best = [...C.models].filter((m) => modelHas(m, "vision")).sort((a, b) => b.size - a.size)[0] || C.models[0];
+  // a model picked in this browser wins; else the configured default; else the largest one that sees images
+  const best = C.models.find((m) => m.default) || [...C.models].filter((m) => modelHas(m, "vision")).sort((a, b) => b.size - a.size)[0] || C.models[0];
   sel.value = C.models.some((m) => m.name === want) ? want : best ? best.name : "";
   chatHint();
 }
