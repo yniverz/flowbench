@@ -135,6 +135,23 @@ func TestChat(t *testing.T) {
 	if len(sum) != 1 || sum[0].Messages != 4 {
 		t.Fatalf("list: %+v", sum)
 	}
+	// fork keeps the original, rewind cuts the chat
+	var fork store.Chat
+	json.Unmarshal(call(t, h, "POST", "/api/chats/"+ch.ID+"/fork", "alice@example.com", strings.NewReader(`{"keep":1}`), "application/json").Body.Bytes(), &fork)
+	if fork.ID == "" || fork.ID == ch.ID || len(fork.Messages) != 1 || fork.ForkOf != ch.ID || fork.Messages[0].Content != "a cat like this" {
+		t.Fatalf("fork: %+v", fork)
+	}
+	if rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/fork", "bob@example.com", strings.NewReader(`{"keep":1}`), "application/json"); rec.Code == 200 {
+		t.Fatal("bob forked alice's chat")
+	}
+	var cut store.Chat
+	json.Unmarshal(call(t, h, "POST", "/api/chats/"+ch.ID+"/rewind", "alice@example.com", strings.NewReader(`{"keep":2}`), "application/json").Body.Bytes(), &cut)
+	if len(cut.Messages) != 2 {
+		t.Fatalf("rewind: %d messages", len(cut.Messages))
+	}
+	if rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/rewind", "alice@example.com", strings.NewReader(`{"keep":9}`), "application/json"); rec.Code != 400 {
+		t.Fatalf("rewind past the end: %d", rec.Code)
+	}
 	if rec := call(t, h, "DELETE", "/api/chats/"+ch.ID, "alice@example.com", nil, ""); rec.Code != 200 {
 		t.Fatalf("delete: %d", rec.Code)
 	}

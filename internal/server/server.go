@@ -107,6 +107,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/chats/{id}", s.updateChat)
 	mux.HandleFunc("DELETE /api/chats/{id}", s.deleteChat)
 	mux.HandleFunc("POST /api/chats/{id}/messages", s.chatSend)
+	mux.HandleFunc("POST /api/chats/{id}/fork", s.forkChat)
+	mux.HandleFunc("POST /api/chats/{id}/rewind", s.rewindChat)
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {

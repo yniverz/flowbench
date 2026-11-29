@@ -301,6 +301,17 @@ main { flex: 1; min-height: 0; }
 .think-text { white-space: pre-wrap; margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--line); max-height: 320px; overflow-y: auto; }
 .thinking.active summary, .typing { animation: pulse 1.6s ease-in-out infinite; }
 .msg-meta { font: 10.5px var(--mono); color: var(--faint); letter-spacing: .03em; }
+.msg-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 26px; }
+.msg-actions { display: flex; gap: 2px; flex-wrap: wrap; align-items: center; opacity: 0; transition: opacity .15s; }
+.msg-actions button { padding: 3px 8px; font-size: 12px; font-weight: 450; }
+.msg-actions button.strong { opacity: 1; color: var(--text); border-color: var(--line-hi); }
+.msg:hover .msg-actions, .msg:focus-within .msg-actions, .msg-actions.show, .msg-actions:has(.strong) { opacity: 1; }
+@media (hover: none) { .msg-actions { opacity: 1; } }
+.msg.user .msg-actions { justify-content: flex-end; }
+.msg.user.editing { width: min(760px, 92%); }
+.msg.user.editing textarea { min-height: 70px; }
+.msg-actions.show .muted { font-size: 12px; margin-right: auto; }
+.fork-note { align-self: center; font-size: 12px; color: var(--faint); border: 1px dashed var(--line-hi); border-radius: 99px; padding: 4px 12px; }
 .values { border: 1px solid var(--line-hi); border-radius: 12px; background: var(--fill); padding: 10px 12px; margin: 0 0 10px; }
 .values-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
 .values-head strong { font-size: 13px; font-weight: 600; }

@@ -28,6 +28,8 @@ type Chat struct {
 	Title    string        `json:"title"`
 	Model    string        `json:"model"`
 	Workflow string        `json:"workflow"`
+	ForkOf   string        `json:"fork_of,omitempty"` // chat this one was forked from
+	ForkAt   int           `json:"fork_at,omitempty"` // number of messages taken over from it
 	Created  time.Time     `json:"created"`
 	Updated  time.Time     `json:"updated"`
 	Messages []ChatMessage `json:"messages"`
@@ -67,6 +69,39 @@ func (c *Chats) path(id string) (string, error) {
 func (c *Chats) New(model, workflow string) (*Chat, error) {
 	now := time.Now().UTC()
 	ch := &Chat{ID: NewID(), Model: model, Workflow: workflow, Created: now, Updated: now, Messages: []ChatMessage{}}
+	return ch, c.Save(ch)
+}
+
+// Fork copies the first n messages of a chat into a new chat (the original stays as it is).
+func (c *Chats) Fork(id string, n int) (*Chat, error) {
+	src, err := c.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if n < 0 || n > len(src.Messages) {
+		return nil, errors.New("invalid message position")
+	}
+	now := time.Now().UTC()
+	title := src.Title
+	if title == "" {
+		title = "New idea"
+	}
+	ch := &Chat{ID: NewID(), Title: strings.TrimSuffix(title, " (fork)") + " (fork)", Model: src.Model, Workflow: src.Workflow,
+		ForkOf: src.ID, ForkAt: n, Created: now, Updated: now, Messages: append([]ChatMessage{}, src.Messages[:n]...)}
+	return ch, c.Save(ch)
+}
+
+// Rewind keeps only the first n messages of a chat.
+func (c *Chats) Rewind(id string, n int) (*Chat, error) {
+	ch, err := c.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if n < 0 || n > len(ch.Messages) {
+		return nil, errors.New("invalid message position")
+	}
+	ch.Messages = ch.Messages[:n]
+	ch.Updated = time.Now().UTC()
 	return ch, c.Save(ch)
 }
 

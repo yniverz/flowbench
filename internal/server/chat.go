@@ -135,6 +135,45 @@ func (s *Server) updateChat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ch)
 }
 
+// forkChat starts a new chat with the first {"keep": n} messages; used for "edit message" and "fork from here".
+func (s *Server) forkChat(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Keep int `json:"keep"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	ch, err := ud(r).Chats.Fork(r.PathValue("id"), body.Keep)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
+}
+
+// rewindChat drops everything after the first {"keep": n} messages; used for "rewind to here" and "retry".
+func (s *Server) rewindChat(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Keep int `json:"keep"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	id := r.PathValue("id")
+	if _, busy := chatLocks.Load(ud(r).ID + "/" + id); busy {
+		writeErr(w, http.StatusConflict, errors.New("an answer is still being written"))
+		return
+	}
+	ch, err := ud(r).Chats.Rewind(id, body.Keep)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
+}
+
 func (s *Server) deleteChat(w http.ResponseWriter, r *http.Request) {
 	if err := ud(r).Chats.Delete(r.PathValue("id")); err != nil {
 		writeErr(w, http.StatusNotFound, err)

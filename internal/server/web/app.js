@@ -1079,7 +1079,8 @@ async function loadChatList() {
 function renderChatList() {
   const box = $("#chat-list");
   if (!C.list.length) { box.replaceChildren(el("p", { class: "muted chat-empty-list" }, "Nothing yet.")); return; }
-  box.replaceChildren(...C.list.map((c) => el("div", { class: "chat-item" + (C.cur && C.cur.id === c.id ? " active" : ""), onclick: () => openChat(c.id) },
+  box.replaceChildren(...C.list.map((c) => el("div", { class: "chat-item" + (C.cur && C.cur.id === c.id ? " active" : ""), title: "Double-click to rename",
+    onclick: () => openChat(c.id), ondblclick: () => renameChat(c) },
     el("div", { class: "t" }, c.title || "New idea"),
     el("div", { class: "s" }, [ago(c.updated), c.workflow].filter(Boolean).join(" · ")),
     el("button", { class: "x ghost small", title: "Delete", onclick: (e) => { e.stopPropagation(); deleteChat(c); } }, "×"))));
@@ -1089,6 +1090,7 @@ async function openChat(id) {
   if (C.busy) return;
   try { C.cur = await api("GET", `/api/chats/${id}`); } catch (e) { toast(e.message, true); return; }
   C.openThink.clear();
+  C.editing = null;
   store.set("chat", id);
   if (C.cur.model && C.models.some((m) => m.name === C.cur.model)) $("#chat-model").value = C.cur.model;
   $("#chat-wf").value = "";
@@ -1112,6 +1114,14 @@ async function newChat(workflow, draft, files) {
   renderChatList();
   renderChatLog();
   $("#chat-input").focus();
+}
+
+async function renameChat(c) {
+  const t = prompt("Name", c.title || "");
+  if (t === null || !t.trim() || t.trim() === c.title) return;
+  try { await api("PATCH", `/api/chats/${c.id}`, { title: t.trim() }); } catch (e) { toast(e.message, true); return; }
+  if (C.cur && C.cur.id === c.id) C.cur.title = t.trim();
+  loadChatList();
 }
 
 async function deleteChat(c) {
@@ -1151,6 +1161,11 @@ function renderChatLog(scroll) {
   const top = log.scrollTop;
   const nodes = msgs.map((m, i) => msgView(m, i));
   if (C.live) nodes.push(msgView(C.live, -1));
+  if (C.cur && C.cur.fork_of) {
+    const src = C.list.find((c) => c.id === C.cur.fork_of);
+    nodes.unshift(el("div", { class: "fork-note" }, C.cur.fork_at ? `Forked after message ${C.cur.fork_at} of ` : "Forked from the start of ",
+      src ? el("button", { type: "button", class: "linkbtn", onclick: () => openChat(src.id) }, src.title || "New idea") : el("span", {}, "a deleted chat")));
+  }
   log.replaceChildren(...nodes);
   log.scrollTop = scroll || nearBottom ? log.scrollHeight : top;
 }
@@ -1194,6 +1209,7 @@ function thinkingBox(m, key, live) {
 }
 
 function msgView(m, i) {
+  if (m.role === "user" && C.editing === i) return editView(m, i);
   if (m.role === "user") {
     return el("div", { class: "msg user" },
       (m.files || []).length ? el("div", { class: "msg-files" }, m.files.map((id) => {
@@ -1201,7 +1217,8 @@ function msgView(m, i) {
         return im ? el("button", { type: "button", class: "chat-file", title: im.name, onclick: () => openLightbox(im) }, libVisual(im))
           : el("span", { class: "muted" }, "(deleted file)");
       })) : null,
-      m.content ? el("div", { class: "bubble" }, m.content) : null);
+      m.content ? el("div", { class: "bubble" }, m.content) : null,
+      msgActions(m, i));
   }
   const live = i === -1;
   const box = el("div", { class: "msg bot" + (live ? " live" : "") });
@@ -1212,10 +1229,78 @@ function msgView(m, i) {
   }
   if (m.content) box.append(el("div", { class: "md" }, md(m.content, live)));
   if (m.error) box.append(el("div", { class: "note " + (m.error === "stopped" ? "warn" : "err") }, m.error === "stopped" ? "Stopped." : m.error));
-  if (!live && m.model) box.append(el("div", { class: "msg-meta" }, m.model));
-  const isLast = C.cur && i === C.cur.messages.length - 1;
-  if (!live && isLast && m.error && m.error !== "stopped") box.append(el("button", { class: "small", onclick: () => sendChat(true) }, "Try again"));
+  if (!live) box.append(el("div", { class: "msg-foot" }, m.model ? el("span", { class: "msg-meta" }, m.model) : null, msgActions(m, i)));
   return box;
+}
+
+// msgActions: copy, edit (forks), retry, rewind, fork – hidden while an answer is being written
+function msgActions(m, i) {
+  if (C.busy || i < 0) return null;
+  const n = C.cur.messages.length;
+  const isLast = i === n - 1;
+  const b = (label, title, fn, cls) => el("button", { type: "button", class: "small ghost" + (cls ? " " + cls : ""), title, onclick: fn }, label);
+  const acts = [];
+  if (m.content) acts.push(b("Copy", "Copy this message", () => navigator.clipboard.writeText(m.content).then(() => toast("Copied"), () => toast("Copy failed", true))));
+  if (m.role === "user") {
+    acts.push(b("Edit", "Change this message – continues in a new chat (fork), this one stays as it is", () => { C.editing = i; renderChatLog(); }));
+    if (isLast) acts.push(b("Get answer", "Ask the model to answer this message", () => sendChat({ retry: true }), "strong"));
+  } else {
+    acts.push(b("Retry", isLast ? "Write this answer again" : "Write this answer again in a new chat (fork)", () => retryAnswer(i)));
+  }
+  if (!isLast) acts.push(b("Rewind to here", "Delete everything after this message", () => rewindTo(i + 1)));
+  if (!isLast) acts.push(b("Fork", "Continue from here in a new chat; this one stays as it is", () => forkAt(i + 1)));
+  return el("div", { class: "msg-actions" }, acts);
+}
+
+function editView(m, i) {
+  const ta = el("textarea", { rows: 3 });
+  ta.value = m.content || "";
+  const send = () => editAndFork(i, ta.value.trim(), m.files || []);
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    if (e.key === "Escape") { C.editing = null; renderChatLog(); }
+  });
+  setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
+  return el("div", { class: "msg user editing" },
+    (m.files || []).length ? el("div", { class: "msg-files" }, m.files.map((id) => { const im = libItem(id); return im ? el("div", { class: "chat-file", title: im.name }, libVisual(im)) : null; }).filter(Boolean)) : null,
+    ta,
+    el("div", { class: "msg-actions show" },
+      el("span", { class: "muted" }, "Sends in a new chat – this one stays as it is"),
+      el("button", { type: "button", class: "small ghost", onclick: () => { C.editing = null; renderChatLog(); } }, "Cancel"),
+      el("button", { type: "button", class: "small primary", onclick: send }, "Send")));
+}
+
+async function forkAt(keep, quiet) {
+  try {
+    const ch = await api("POST", `/api/chats/${C.cur.id}/fork`, { keep });
+    await loadChatList();
+    await openChat(ch.id);
+    if (!quiet) toast("Forked – the original chat is unchanged");
+    return ch;
+  } catch (e) { toast(e.message, true); return null; }
+}
+
+async function rewindTo(keep) {
+  const drop = C.cur.messages.length - keep;
+  if (!confirm(`Delete the ${drop} message${drop === 1 ? "" : "s"} after this one? (Use Fork instead to keep them.)`)) return;
+  try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep }); } catch (e) { toast(e.message, true); return; }
+  renderChatLog(); loadChatList();
+}
+
+// retryAnswer writes answer i again: in place for the last answer, else in a fork so nothing is lost
+async function retryAnswer(i) {
+  if (i === C.cur.messages.length - 1) {
+    try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep: i }); } catch (e) { toast(e.message, true); return; }
+  } else if (!(await forkAt(i, true))) return;
+  renderChatLog();
+  sendChat({ retry: true });
+}
+
+async function editAndFork(i, content, files) {
+  if (!content && !files.length) return;
+  C.editing = null;
+  if (!(await forkAt(i, true))) return;
+  sendChat({ content, files });
 }
 
 // md renders a small, safe subset of Markdown (paragraphs, lists, headings, code, bold) without innerHTML.
@@ -1334,29 +1419,29 @@ function useValues(values) {
 }
 
 // ---- sending ----
-async function sendChat(retry) {
+async function sendChat(opts) {
   if (C.busy) return;
   const m = chatModel();
   if (!m) { toast("No model available", true); return; }
-  const content = retry ? "" : $("#chat-input").value.trim();
-  const files = retry ? [] : [...C.files];
+  const retry = !!(opts && opts.retry);
+  const given = opts && opts.content !== undefined;
+  const content = retry ? "" : given ? opts.content : $("#chat-input").value.trim();
+  const files = retry ? [] : given ? opts.files || [] : [...C.files];
   if (!retry && !content && !files.length) return;
   const workflow = $("#chat-wf").value;
   if (!C.cur) {
     try { C.cur = await api("POST", "/api/chats", { model: m.name, workflow }); } catch (e) { toast(e.message, true); return; }
     store.set("chat", C.cur.id);
   }
-  if (retry) C.cur.messages = C.cur.messages.filter((x, i, a) => !(i === a.length - 1 && x.role === "assistant"));
   C.busy = true;
+  C.editing = null;
   C.abort = new AbortController();
   C.live = { role: "assistant", content: "", thinking: "" };
   $("#chat-stop").hidden = false;
   chatHint();
   if (!retry) {
     C.cur.messages.push({ role: "user", content, files });
-    $("#chat-input").value = "";
-    C.files = [];
-    renderChatFiles();
+    if (!given) { $("#chat-input").value = ""; C.files = []; renderChatFiles(); }
   }
   renderChatLog(true);
   let frame = 0;
@@ -1401,11 +1486,11 @@ async function sendChat(retry) {
   loadChatList();
 }
 
-$("#chat-send").addEventListener("click", () => sendChat(false));
+$("#chat-send").addEventListener("click", () => sendChat());
 $("#chat-stop").addEventListener("click", () => { if (C.abort) C.abort.abort(); });
 $("#chat-new").addEventListener("click", () => newChat(S.wf || $("#chat-wf").value));
 $("#chat-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(false); }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
 });
 $("#chat-input").addEventListener("paste", async (e) => {
   const files = [...(e.clipboardData && e.clipboardData.files) || []].filter((f) => fileMatches(f, "image"));
