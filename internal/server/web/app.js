@@ -1190,14 +1190,20 @@ function updateLive() {
     if (!d) { d = thinkingBox(m, "live", true); box.prepend(d); }
     const t = $(".think-text", d);
     const follow = t.scrollHeight - t.scrollTop - t.clientHeight < 30;
-    if (t.textContent.length !== m.thinking.length) t.textContent = m.thinking;
+    // append only the new part: the existing text (and a selection in it) stays untouched
+    const node = t.firstChild;
+    if (node && node.nodeType === 3 && m.thinking.startsWith(node.data)) {
+      if (m.thinking.length > node.data.length) node.appendData(m.thinking.slice(node.data.length));
+    } else t.textContent = m.thinking;
     if (follow) t.scrollTop = t.scrollHeight;
-    $("summary", d).textContent = thinkLabel(m, true);
-    d.classList.toggle("active", !m.content);
+    // touch the label only when it changes: Safari drops a click if the text under the pointer is replaced
+    const lbl = $("summary .lbl", d), label = thinkLabel(m, true);
+    if (lbl.textContent !== label) lbl.textContent = label;
+    if (d.classList.contains("active") === !!m.content) d.classList.toggle("active", !m.content);
   }
   const typing = $(".typing", box);
   if (typing && (m.thinking || m.content)) typing.remove();
-  else if (typing) typing.textContent = waitLabel(m);
+  else if (typing && typing.textContent !== waitLabel(m)) typing.textContent = waitLabel(m);
   if (m.content) {
     let mdBox = $(".md", box);
     if (!mdBox) { mdBox = el("div", { class: "md" }); box.append(mdBox); }
@@ -1222,7 +1228,7 @@ function thinkLabel(m, live) {
 // thinkingBox is closed unless the user opened it; that choice survives redraws.
 function thinkingBox(m, key, live) {
   const d = el("details", { class: "thinking" + (live && !m.content ? " active" : "") },
-    el("summary", {}, thinkLabel(m, live)),
+    el("summary", { title: "Show or hide the model's reasoning" }, el("span", { class: "lbl" }, thinkLabel(m, live))),
     el("div", { class: "think-text" }, m.thinking));
   d.open = C.openThink.has(key);
   d.addEventListener("toggle", () => { if (d.open) C.openThink.add(key); else C.openThink.delete(key); });

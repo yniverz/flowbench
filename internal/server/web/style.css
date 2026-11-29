@@ -298,6 +298,9 @@ main { flex: 1; min-height: 0; }
 .thinking { font-size: 12.5px; color: var(--faint); }
 .thinking summary { cursor: pointer; list-style: none; color: var(--faint); }
 .thinking summary::before { content: "→ "; }
+/* the label changes while the model thinks; clicks must hit the summary itself, not the changing text */
+.thinking summary > span { pointer-events: none; }
+.thinking summary { -webkit-user-select: none; user-select: none; padding: 2px 0; }
 .thinking[open] summary::before { content: "↓ "; }
 .think-text { white-space: pre-wrap; margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--line); max-height: 320px; overflow-y: auto; }
 .thinking.active summary, .typing { animation: pulse 1.6s ease-in-out infinite; }
