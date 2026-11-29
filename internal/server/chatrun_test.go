@@ -245,6 +245,9 @@ func TestNoWorkflowRules(t *testing.T) {
 		t.Fatalf("run workflow %q", run.Workflow)
 	}
 	p := s.chatSystemPrompt(context.Background(), "t2i", true)
+	if !strings.Contains(p, "start from the original and describe all") {
+		t.Fatal("no advice about starting from the original picture")
+	}
 	if strings.Contains(p, "WHICH WORKFLOW") || !strings.Contains(p, `"_workflow": "<exact name>"`) || !strings.Contains(p, `SELECTED by the user: "t2i"`) {
 		t.Fatalf("system prompt:\n%s", p)
 	}

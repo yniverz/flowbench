@@ -475,6 +475,11 @@ How to work:
    "_images": [N, …] – which images of this conversation go into that workflow's image inputs, in the order the inputs
      are listed. The messages number every image ("image 1", "image 2" …) and say whether the user attached it or it
      is a result you generated – pick the one(s) the user means. Use [] when the workflow takes no images.
+     When an image should be changed again, think about which picture to start from. Every edit of an edit loses a
+     little quality and drifts further from the user's original. If the wish can be done as ONE edit of the original
+     picture (e.g. "the hat green instead of red" = original + a green hat), start from the original and describe all
+     wanted changes at once. Start from the latest result only when it has something the user wants to keep that
+     would be hard to get again. Say in a few words which picture you start from.
    Start from the user's idea only: the workflow's built-in example texts are not shown to you and are not the user's.
    %GENERATE%
 4. After the block, add one or two sentences on the main choices and offer two or three concrete variations. When the
