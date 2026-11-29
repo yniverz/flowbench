@@ -257,6 +257,7 @@ main { flex: 1; min-height: 0; }
 .chat-item.active { background: var(--fill-hi); border-color: var(--line); }
 .chat-item .t { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-item .s { font: 11px var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+.chat-item.writing .s { color: var(--text); animation: pulse 1.6s ease-in-out infinite; }
 .chat-item .x { position: absolute; top: 7px; right: 4px; padding: 2px 8px; opacity: 0; }
 .chat-item:hover .x, .chat-item .x:focus-visible { opacity: 1; }
 .chat-main { flex: 1; width: auto; min-width: 0; }

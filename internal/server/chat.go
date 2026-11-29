@@ -3,14 +3,12 @@ package server
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -26,9 +24,6 @@ const (
 	chatImageSide = 1024 // images are scaled down before they go to the model
 	chatMaxImages = 8    // only the most recent attached images are sent along
 )
-
-// chatLocks makes sure only one answer per chat is generated at a time.
-var chatLocks sync.Map
 
 func (s *Server) chatOn(w http.ResponseWriter) bool {
 	if s.cfg.Ollama == nil {
@@ -67,7 +62,15 @@ func (s *Server) listChats(w http.ResponseWriter, r *http.Request) {
 	if !s.chatOn(w) {
 		return
 	}
-	writeJSON(w, http.StatusOK, ud(r).Chats.List())
+	type item struct {
+		store.ChatSummary
+		Writing bool `json:"writing"`
+	}
+	out := []item{}
+	for _, c := range ud(r).Chats.List() {
+		out = append(out, item{c, chatBusy(ud(r).ID, c.ID)})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) createChat(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +99,10 @@ func (s *Server) getChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, ch)
+	writeJSON(w, http.StatusOK, struct {
+		*store.Chat
+		Writing bool `json:"writing"` // an answer is being written – follow it with GET …/live
+	}{ch, chatBusy(ud(r).ID, ch.ID)})
 }
 
 func (s *Server) updateChat(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +116,7 @@ func (s *Server) updateChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if _, busy := chatLocks.Load(ud(r).ID + "/" + id); busy {
+	if chatBusy(ud(r).ID, id) {
 		writeErr(w, http.StatusConflict, errors.New("an answer is still being written"))
 		return
 	}
@@ -162,7 +168,7 @@ func (s *Server) rewindChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if _, busy := chatLocks.Load(ud(r).ID + "/" + id); busy {
+	if chatBusy(ud(r).ID, id) {
 		writeErr(w, http.StatusConflict, errors.New("an answer is still being written"))
 		return
 	}
@@ -175,6 +181,9 @@ func (s *Server) rewindChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteChat(w http.ResponseWriter, r *http.Request) {
+	if v, ok := chatJobs.Load(chatKey(ud(r).ID, r.PathValue("id"))); ok {
+		v.(*chatJob).stop()
+	}
 	if err := ud(r).Chats.Delete(r.PathValue("id")); err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
@@ -182,9 +191,7 @@ func (s *Server) deleteChat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// chatSend adds the user's message and streams the assistant's answer as NDJSON lines:
-// {"type":"thinking"|"content","text":…}, then {"type":"done","message":{…}} or {"type":"error","error":…}.
-// The (possibly partial) answer is saved even if the browser goes away.
+// chatSend adds the user's message, starts the answer as a background job and follows it (see chatjob.go).
 func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	if !s.chatOn(w) {
 		return
@@ -202,13 +209,6 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	data := ud(r)
 	id := r.PathValue("id")
-	key := data.ID + "/" + id
-	if _, busy := chatLocks.LoadOrStore(key, true); busy {
-		writeErr(w, http.StatusConflict, errors.New("an answer is still being written"))
-		return
-	}
-	defer chatLocks.Delete(key)
-
 	ch, err := data.Chats.Get(id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
@@ -228,6 +228,26 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+
+	key := chatKey(data.ID, id)
+	j, jctx := newChatJob(model.Name)
+	if _, busy := chatJobs.LoadOrStore(key, j); busy {
+		j.cancel()
+		writeErr(w, http.StatusConflict, errors.New("an answer is still being written"))
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			chatJobs.Delete(key)
+			j.cancel()
+		}
+	}()
+	// re-read under the reservation, so nothing changed the messages in between
+	if ch2, err := data.Chats.Get(id); err == nil {
+		ch.Messages, ch.Title = ch2.Messages, ch2.Title
+	}
+
 	content := strings.TrimSpace(body.Content)
 	files := []string{}
 	for _, f := range body.Files {
@@ -257,59 +277,9 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		think := body.Think == nil || *body.Think
 		req.Think = &think
 	}
-
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	fl, _ := w.(http.Flusher)
-	enc := json.NewEncoder(w)
-	emit := func(v any) error {
-		if err := enc.Encode(v); err != nil {
-			return err
-		}
-		if fl != nil {
-			fl.Flush()
-		}
-		return nil
-	}
-	_ = emit(map[string]any{"type": "start", "user": ch.Messages[len(ch.Messages)-1]})
-
-	var thinking, answer strings.Builder
-	chatErr := s.cfg.Ollama.Chat(r.Context(), req, func(c ollama.Chunk) error {
-		thinking.WriteString(c.Thinking)
-		answer.WriteString(c.Content)
-		if c.Thinking != "" {
-			_ = emit(map[string]string{"type": "thinking", "text": c.Thinking})
-		}
-		if c.Content != "" {
-			_ = emit(map[string]string{"type": "content", "text": c.Content})
-		}
-		return nil // a gone browser cancels r.Context(), which stops the stream
-	})
-	msg := store.ChatMessage{Role: "assistant", Content: strings.TrimSpace(answer.String()), Thinking: strings.TrimSpace(thinking.String()),
-		Model: model.Name, At: time.Now().UTC()}
-	if chatErr != nil {
-		msg.Error = chatErr.Error()
-		if errors.Is(r.Context().Err(), context.Canceled) {
-			msg.Error = "stopped"
-		}
-	}
-	if msg.Content != "" || msg.Thinking != "" || msg.Error != "" {
-		// re-read: only this request may change the chat's messages while it holds the lock, but keep title edits etc.
-		if cur, err := data.Chats.Get(id); err == nil {
-			cur.Messages = append(ch.Messages, msg)
-			cur.Model, cur.Workflow, cur.Updated = ch.Model, ch.Workflow, msg.At
-			if cur.Title == "" {
-				cur.Title = ch.Title
-			}
-			_ = data.Chats.Save(cur)
-		}
-	}
-	if chatErr != nil {
-		_ = emit(map[string]any{"type": "error", "error": msg.Error, "message": msg})
-		return
-	}
-	_ = emit(map[string]any{"type": "done", "message": msg})
+	started = true
+	go s.runChatJob(jctx, key, j, data, ch, req)
+	followJob(w, r, j)
 }
 
 func chatTitle(content string, files []string, data *store.UserData) string {

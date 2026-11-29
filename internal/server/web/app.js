@@ -963,7 +963,8 @@ async function editFields(name) {
 // ---------- prompt chat ----------
 // A conversation with a local language model (Ollama) that asks what the user wants and then writes the form values
 // for the target workflow in a ```flowbench block; "Use in Generate" puts them into the form.
-const C = { models: [], list: [], cur: null, files: [], busy: false, abort: null, live: null, openThink: new Set() };
+// live = the answer being written for the open chat (a server-side job; we only follow it), reader = our stream of it
+const C = { models: [], list: [], cur: null, files: [], live: null, reader: null, sending: false, openThink: new Set() };
 
 const chatModel = () => C.models.find((m) => m.name === $("#chat-model").value);
 const modelHas = (m, cap) => !!m && (m.capabilities || []).includes(cap);
@@ -1034,7 +1035,11 @@ async function initChat() {
   await Promise.all([loadChatModels(), loadChatList()]);
   fillChatWf();
   refreshChatStatus();
-  setInterval(() => { if ($("#view-chat").classList.contains("active") && !document.hidden) refreshChatStatus(); }, 10000);
+  setInterval(() => {
+    if (!$("#view-chat").classList.contains("active") || document.hidden) return;
+    refreshChatStatus();
+    if (C.list.some((c) => c.writing)) loadChatList(); // answers written in the background finish there too
+  }, 10000);
   const last = store.get("chat", "");
   if (last && C.list.some((c) => c.id === last)) await openChat(last); else renderChatLog();
 }
@@ -1068,7 +1073,7 @@ function chatHint() {
   if (C.files.some((id) => { const im = libItem(id); return im && itemKind(im) === "audio"; })) parts.push("songs: the model only sees the file name – say what you like about them");
   if (!runnableWf($("#chat-wf").value)) parts.push("pick an available workflow");
   $("#chat-hint").textContent = parts.join(" · ");
-  $("#chat-send").disabled = C.busy || !m || !runnableWf($("#chat-wf").value);
+  $("#chat-send").disabled = !!C.live || C.sending || !m || !runnableWf($("#chat-wf").value);
 }
 
 async function loadChatList() {
@@ -1079,15 +1084,15 @@ async function loadChatList() {
 function renderChatList() {
   const box = $("#chat-list");
   if (!C.list.length) { box.replaceChildren(el("p", { class: "muted chat-empty-list" }, "Nothing yet.")); return; }
-  box.replaceChildren(...C.list.map((c) => el("div", { class: "chat-item" + (C.cur && C.cur.id === c.id ? " active" : ""), title: "Double-click to rename",
+  box.replaceChildren(...C.list.map((c) => el("div", { class: "chat-item" + (C.cur && C.cur.id === c.id ? " active" : "") + (c.writing ? " writing" : ""), title: "Double-click to rename",
     onclick: () => openChat(c.id), ondblclick: () => renameChat(c) },
     el("div", { class: "t" }, c.title || "New idea"),
-    el("div", { class: "s" }, [ago(c.updated), c.workflow].filter(Boolean).join(" · ")),
+    el("div", { class: "s" }, c.writing ? "writing an answer…" : [ago(c.updated), c.workflow].filter(Boolean).join(" · ")),
     el("button", { class: "x ghost small", title: "Delete", onclick: (e) => { e.stopPropagation(); deleteChat(c); } }, "×"))));
 }
 
 async function openChat(id) {
-  if (C.busy) return;
+  detach();
   try { C.cur = await api("GET", `/api/chats/${id}`); } catch (e) { toast(e.message, true); return; }
   C.openThink.clear();
   C.editing = null;
@@ -1096,13 +1101,15 @@ async function openChat(id) {
   $("#chat-wf").value = "";
   fillChatWf();
   $("#chat-wf").value = [...$("#chat-wf").options].some((o) => o.value === C.cur.workflow) ? C.cur.workflow : "";
+  if (C.cur.writing) beginLive(id);
   chatHint();
   renderChatList();
   renderChatLog(true);
+  if (C.cur.writing) attach(id);
 }
 
 async function newChat(workflow, draft, files) {
-  if (C.busy) return;
+  detach();
   C.cur = null;
   store.set("chat", "");
   fillChatWf();
@@ -1127,7 +1134,7 @@ async function renameChat(c) {
 async function deleteChat(c) {
   if (!confirm(`Delete "${c.title || "New idea"}"? Attached files stay in the library.`)) return;
   try { await api("DELETE", `/api/chats/${c.id}`); } catch (e) { toast(e.message, true); return; }
-  if (C.cur && C.cur.id === c.id) { C.cur = null; store.set("chat", ""); renderChatLog(); }
+  if (C.cur && C.cur.id === c.id) { detach(); C.cur = null; store.set("chat", ""); chatHint(); renderChatLog(); }
   loadChatList();
 }
 
@@ -1183,13 +1190,14 @@ function updateLive() {
     if (!d) { d = thinkingBox(m, "live", true); box.prepend(d); }
     const t = $(".think-text", d);
     const follow = t.scrollHeight - t.scrollTop - t.clientHeight < 30;
-    t.textContent = m.thinking;
+    if (t.textContent.length !== m.thinking.length) t.textContent = m.thinking;
     if (follow) t.scrollTop = t.scrollHeight;
-    $("summary", d).textContent = m.content ? "Thought process" : "Thinking…";
+    $("summary", d).textContent = thinkLabel(m, true);
     d.classList.toggle("active", !m.content);
   }
   const typing = $(".typing", box);
   if (typing && (m.thinking || m.content)) typing.remove();
+  else if (typing) typing.textContent = waitLabel(m);
   if (m.content) {
     let mdBox = $(".md", box);
     if (!mdBox) { mdBox = el("div", { class: "md" }); box.append(mdBox); }
@@ -1198,10 +1206,23 @@ function updateLive() {
   if (nearBottom) log.scrollTop = log.scrollHeight;
 }
 
+const secsSince = (t) => Math.max(0, Math.round((Date.now() - t) / 1000));
+// waitLabel: before the first token – the model may still be loading on the server
+function waitLabel(m) {
+  const loaded = C.status && (C.status.loaded || []).some((x) => x.name === m.model);
+  return `Waiting for ${shortModel(m.model || "the model")} … ${secsSince(m.started)} s` +
+    (C.status && !loaded ? " – it isn't loaded yet, loading can take a minute" : "");
+}
+function thinkLabel(m, live) {
+  if (!live) return "Thought process";
+  if (!m.content) return `Thinking … ${secsSince(m.firstAt || m.started)} s`;
+  return m.contentAt && m.firstAt ? `Thought for ${Math.max(1, Math.round((m.contentAt - m.firstAt) / 1000))} s` : "Thought process";
+}
+
 // thinkingBox is closed unless the user opened it; that choice survives redraws.
 function thinkingBox(m, key, live) {
   const d = el("details", { class: "thinking" + (live && !m.content ? " active" : "") },
-    el("summary", {}, live && !m.content ? "Thinking…" : "Thought process"),
+    el("summary", {}, thinkLabel(m, live)),
     el("div", { class: "think-text" }, m.thinking));
   d.open = C.openThink.has(key);
   d.addEventListener("toggle", () => { if (d.open) C.openThink.add(key); else C.openThink.delete(key); });
@@ -1225,7 +1246,7 @@ function msgView(m, i) {
   if (m.thinking) {
     box.append(thinkingBox(m, live ? "live" : String(i), live));
   } else if (live && !m.content) {
-    box.append(el("div", { class: "muted typing" }, "Writing…"));
+    box.append(el("div", { class: "muted typing" }, waitLabel(m)));
   }
   if (m.content) box.append(el("div", { class: "md" }, md(m.content, live)));
   if (m.error) box.append(el("div", { class: "note " + (m.error === "stopped" ? "warn" : "err") }, m.error === "stopped" ? "Stopped." : m.error));
@@ -1233,16 +1254,16 @@ function msgView(m, i) {
   return box;
 }
 
-// msgActions: copy, edit (forks), retry, rewind, fork – hidden while an answer is being written
+// msgActions: copy, edit, retry, rewind, fork – hidden while an answer is being written
 function msgActions(m, i) {
-  if (C.busy || i < 0) return null;
+  if (C.live || i < 0) return null;
   const n = C.cur.messages.length;
   const isLast = i === n - 1;
   const b = (label, title, fn, cls) => el("button", { type: "button", class: "small ghost" + (cls ? " " + cls : ""), title, onclick: fn }, label);
   const acts = [];
   if (m.content) acts.push(b("Copy", "Copy this message", () => navigator.clipboard.writeText(m.content).then(() => toast("Copied"), () => toast("Copy failed", true))));
   if (m.role === "user") {
-    acts.push(b("Edit", "Change this message – continues in a new chat (fork), this one stays as it is", () => { C.editing = i; renderChatLog(); }));
+    acts.push(b("Edit", isLast ? "Change this message" : "Change this message – continues in a new chat (fork), this one stays as it is", () => { C.editing = i; renderChatLog(); }));
     if (isLast) acts.push(b("Get answer", "Ask the model to answer this message", () => sendChat({ retry: true }), "strong"));
   } else {
     acts.push(b("Retry", isLast ? "Write this answer again" : "Write this answer again in a new chat (fork)", () => retryAnswer(i)));
@@ -1265,7 +1286,7 @@ function editView(m, i) {
     (m.files || []).length ? el("div", { class: "msg-files" }, m.files.map((id) => { const im = libItem(id); return im ? el("div", { class: "chat-file", title: im.name }, libVisual(im)) : null; }).filter(Boolean)) : null,
     ta,
     el("div", { class: "msg-actions show" },
-      el("span", { class: "muted" }, "Sends in a new chat – this one stays as it is"),
+      el("span", { class: "muted" }, i === C.cur.messages.length - 1 ? "Replaces this message" : "Sends in a new chat – this one stays as it is"),
       el("button", { type: "button", class: "small ghost", onclick: () => { C.editing = null; renderChatLog(); } }, "Cancel"),
       el("button", { type: "button", class: "small primary", onclick: send }, "Send")));
 }
@@ -1296,10 +1317,13 @@ async function retryAnswer(i) {
   sendChat({ retry: true });
 }
 
+// editAndFork: a message with nothing after it is replaced in place; otherwise the edit continues in a fork
 async function editAndFork(i, content, files) {
   if (!content && !files.length) return;
   C.editing = null;
-  if (!(await forkAt(i, true))) return;
+  if (i === C.cur.messages.length - 1) {
+    try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep: i }); } catch (e) { toast(e.message, true); renderChatLog(); return; }
+  } else if (!(await forkAt(i, true))) return;
   sendChat({ content, files });
 }
 
@@ -1418,9 +1442,101 @@ function useValues(values) {
   toast(`Filled ${filled.join(", ") || "nothing"}${skipped.length ? ` · skipped ${skipped.join(", ")} (invalid)` : ""} – review and press Run`, !filled.length);
 }
 
-// ---- sending ----
+// ---- sending and following ----
+// The server writes the answer as a background job: leaving the tab, switching chats or a dropped connection only ends
+// our stream of it – coming back re-attaches. Only the Stop button stops it.
+function beginLive(chatId) {
+  C.live = { role: "assistant", content: "", thinking: "", model: $("#chat-model").value, started: Date.now(), firstAt: 0, contentAt: 0 };
+  C.liveFor = chatId;
+  $("#chat-stop").hidden = false;
+  clearInterval(C.liveTimer);
+  C.liveTimer = setInterval(() => { if (C.live) updateLive(); }, 1000); // keeps the seconds counting
+  chatHint();
+}
+
+// detach stops following (not the answer itself) – used when another chat is opened
+function detach() {
+  if (C.reader) { C.reader.abort(); C.reader = null; }
+  C.live = null; C.liveFor = null;
+  clearInterval(C.liveTimer); C.liveTimer = null;
+  $("#chat-stop").hidden = true;
+}
+
+// readAnswer reads the job's NDJSON stream into C.live; true when the answer is finished
+async function readAnswer(res, ctl) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", last = Date.now(), finished = false, frame = 0;
+  const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; updateLive(); }); };
+  // the server pings every 10 s; silence for 25 s means the connection is gone (e.g. a phone in the background)
+  const watch = setInterval(() => { if (Date.now() - last > 25000) { ctl.stale = true; ctl.abort(); } }, 5000);
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      last = Date.now();
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line || !C.live) continue;
+        const ev = JSON.parse(line);
+        const L = C.live;
+        if (ev.type === "snapshot") {
+          L.thinking = ev.thinking || ""; L.content = ev.content || ""; L.model = ev.model || L.model;
+          if (ev.started) L.started = Date.parse(ev.started);
+          L.firstAt = ev.first_at ? Date.parse(ev.first_at) : 0;
+          L.contentAt = ev.content_at ? Date.parse(ev.content_at) : 0;
+        } else if (ev.type === "thinking") { L.thinking += ev.text; if (!L.firstAt) L.firstAt = Date.now(); }
+        else if (ev.type === "content") { L.content += ev.text; if (!L.firstAt) L.firstAt = Date.now(); if (!L.contentAt) L.contentAt = Date.now(); }
+        else if (ev.type === "done") finished = true;
+        else if (ev.type === "error") { finished = true; if (ev.error !== "stopped") toast(ev.error, true); }
+        redraw();
+      }
+    }
+  } finally { clearInterval(watch); }
+  return finished;
+}
+
+// attach follows the answer being written for a chat, reconnecting until it is finished
+async function attach(chatId) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (!C.cur || C.cur.id !== chatId || C.reader) return;
+    const ctl = new AbortController();
+    C.reader = ctl;
+    let finished = false;
+    try {
+      const res = await fetch(`/api/chats/${chatId}/live`, { signal: ctl.signal, headers: { "X-Flowbench": "1" } });
+      if (res.status === 204) finished = true;
+      else if (res.ok) { if (!C.live) beginLive(chatId); finished = await readAnswer(res, ctl); }
+    } catch (e) {
+      if (e.name === "AbortError" && !ctl.stale) { if (C.reader === ctl) C.reader = null; return; } // we left this chat
+    }
+    if (C.reader === ctl) C.reader = null;
+    if (finished) break;
+    await new Promise((r) => setTimeout(r, Math.min(5000, 500 * (attempt + 1))));
+  }
+  await finishLive(chatId);
+}
+
+// finishLive shows what the server saved (also a partial or failed answer)
+async function finishLive(chatId) {
+  if (!C.cur || C.cur.id !== chatId) return;
+  try { C.cur = await api("GET", `/api/chats/${chatId}`); } catch { /* keep */ }
+  if (C.cur.writing) { attach(chatId); return; } // still going (we gave up re-connecting too early)
+  C.live = null; C.liveFor = null;
+  clearInterval(C.liveTimer); C.liveTimer = null;
+  $("#chat-stop").hidden = true;
+  if (C.openThink.delete("live")) C.openThink.add(String(C.cur.messages.length - 1));
+  refreshChatStatus();
+  chatHint();
+  renderChatLog();
+  loadChatList();
+}
+
 async function sendChat(opts) {
-  if (C.busy) return;
+  if (C.live || C.sending) return;
   const m = chatModel();
   if (!m) { toast("No model available", true); return; }
   const retry = !!(opts && opts.retry);
@@ -1429,65 +1545,54 @@ async function sendChat(opts) {
   const files = retry ? [] : given ? opts.files || [] : [...C.files];
   if (!retry && !content && !files.length) return;
   const workflow = $("#chat-wf").value;
+  C.sending = true;
+  chatHint();
   if (!C.cur) {
-    try { C.cur = await api("POST", "/api/chats", { model: m.name, workflow }); } catch (e) { toast(e.message, true); return; }
+    try { C.cur = await api("POST", "/api/chats", { model: m.name, workflow }); } catch (e) { toast(e.message, true); C.sending = false; chatHint(); return; }
     store.set("chat", C.cur.id);
   }
-  C.busy = true;
+  const chatId = C.cur.id;
   C.editing = null;
-  C.abort = new AbortController();
-  C.live = { role: "assistant", content: "", thinking: "" };
-  $("#chat-stop").hidden = false;
-  chatHint();
   if (!retry) {
     C.cur.messages.push({ role: "user", content, files });
     if (!given) { $("#chat-input").value = ""; C.files = []; renderChatFiles(); }
   }
+  beginLive(chatId);
   renderChatLog(true);
-  let frame = 0;
-  const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; updateLive(); }); };
+  const ctl = new AbortController();
+  C.reader = ctl;
+  let finished = false;
   try {
-    const res = await fetch(`/api/chats/${C.cur.id}/messages`, {
-      method: "POST", signal: C.abort.signal,
+    const res = await fetch(`/api/chats/${chatId}/messages`, {
+      method: "POST", signal: ctl.signal,
       headers: { "X-Flowbench": "1", "Content-Type": "application/json" },
       body: JSON.stringify({ content, files, model: m.name, workflow, think: $("#chat-think").checked }),
     });
     if (!res.ok) { let d = null; try { d = await res.json(); } catch { /* */ } throw new Error((d && d.error) || res.statusText); }
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        const ev = JSON.parse(line);
-        if (ev.type === "thinking") C.live.thinking += ev.text;
-        else if (ev.type === "content") C.live.content += ev.text;
-        else if (ev.type === "error") toast(ev.error, true);
-        redraw();
-      }
-    }
+    loadChatList();
+    finished = await readAnswer(res, ctl);
   } catch (e) {
+    if (e.name === "AbortError" && !ctl.stale) { C.sending = false; if (C.reader === ctl) C.reader = null; return; } // we left this chat; the answer goes on
     if (e.name !== "AbortError") toast(e.message, true);
   }
-  // the server saved the message (also a partial or failed one); show what it stored
-  C.busy = false; C.abort = null; C.live = null;
-  $("#chat-stop").hidden = true;
-  try { C.cur = await api("GET", `/api/chats/${C.cur.id}`); } catch { /* keep local */ }
-  if (C.openThink.delete("live")) C.openThink.add(String(C.cur.messages.length - 1));
-  refreshChatStatus();
-  chatHint();
-  renderChatLog();
-  loadChatList();
+  C.sending = false;
+  if (C.reader === ctl) C.reader = null;
+  if (finished) await finishLive(chatId); else attach(chatId);
 }
 
 $("#chat-send").addEventListener("click", () => sendChat());
-$("#chat-stop").addEventListener("click", () => { if (C.abort) C.abort.abort(); });
+$("#chat-stop").addEventListener("click", () => {
+  if (C.liveFor) api("POST", `/api/chats/${C.liveFor}/stop`).catch((e) => toast(e.message, true));
+});
+// back from another app/tab: pick up an answer that was written meanwhile
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden || !C.cur || !$("#view-chat").classList.contains("active") || C.reader || C.sending) return;
+  let ch;
+  try { ch = await api("GET", `/api/chats/${C.cur.id}`); } catch { return; }
+  if (!C.cur || ch.id !== C.cur.id || C.reader) return;
+  if (ch.writing) { if (!C.live) beginLive(ch.id); attach(ch.id); }
+  else if (C.live || ch.messages.length !== C.cur.messages.length) finishLive(ch.id);
+});
 $("#chat-new").addEventListener("click", () => newChat(S.wf || $("#chat-wf").value));
 $("#chat-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
@@ -1522,11 +1627,11 @@ $("#chat-attach").addEventListener("click", () => openPicker("this idea", "image
 $("#chat-model").addEventListener("change", () => {
   store.set("chatModel", $("#chat-model").value);
   chatHint();
-  if (C.cur && !C.busy) api("PATCH", `/api/chats/${C.cur.id}`, { model: $("#chat-model").value }).catch(() => {});
+  if (C.cur && !C.live) api("PATCH", `/api/chats/${C.cur.id}`, { model: $("#chat-model").value }).catch(() => {});
 });
 $("#chat-wf").addEventListener("change", () => {
   chatHint();
-  if (C.cur && !C.busy) api("PATCH", `/api/chats/${C.cur.id}`, { workflow: $("#chat-wf").value }).then((c) => { C.cur.workflow = c.workflow; renderChatLog(); loadChatList(); }).catch(() => {});
+  if (C.cur && !C.live) api("PATCH", `/api/chats/${C.cur.id}`, { workflow: $("#chat-wf").value }).then((c) => { C.cur.workflow = c.workflow; renderChatLog(); loadChatList(); }).catch(() => {});
   else renderChatLog();
 });
 $("#chat-think").addEventListener("change", () => store.set("chatThink", $("#chat-think").checked));

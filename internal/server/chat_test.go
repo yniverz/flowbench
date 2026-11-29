@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"image/color"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yniverz/flowbench/internal/comfy"
 	"github.com/yniverz/flowbench/internal/ollama"
@@ -154,5 +156,139 @@ func TestChat(t *testing.T) {
 	}
 	if rec := call(t, h, "DELETE", "/api/chats/"+ch.ID, "alice@example.com", nil, ""); rec.Code != 200 {
 		t.Fatalf("delete: %d", rec.Code)
+	}
+}
+
+// slowOllama streams one token per tick until told to finish, so a test can leave and come back mid-answer.
+func slowOllama(t *testing.T, finish <-chan struct{}) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			io.WriteString(w, `{"models":[{"name":"m:1b","size":1}]}`)
+		case "/api/show":
+			io.WriteString(w, `{"capabilities":["completion"]}`)
+		case "/api/chat":
+			for {
+				select {
+				case <-finish:
+					io.WriteString(w, `{"message":{"content":" end"},"done":true}`+"\n")
+					return
+				case <-r.Context().Done():
+					return
+				case <-time.After(20 * time.Millisecond):
+					io.WriteString(w, `{"message":{"content":"x"},"done":false}`+"\n")
+					w.(http.Flusher).Flush()
+				}
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestChatAnswerSurvivesLeaving(t *testing.T) {
+	finish := make(chan struct{})
+	fo := slowOllama(t, finish)
+	st, _ := store.Open(t.TempDir(), "", store.UserIDFor("boss@example.com"))
+	st.WriteWorkflow("w", []byte(`{"1": {"class_type": "CLIPTextEncode", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}}}`))
+	c, _ := comfy.New("http://127.0.0.1:1")
+	oc, _ := ollama.New(fo.URL)
+	s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Ollama: oc}, c, st)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	h := s.Handler()
+
+	var ch store.Chat
+	json.Unmarshal(call(t, h, "POST", "/api/chats", "alice@example.com", strings.NewReader(`{"model":"m:1b","workflow":"w"}`), "application/json").Body.Bytes(), &ch)
+	do := func(ctx context.Context, method, path, body string) *http.Response {
+		req, _ := http.NewRequestWithContext(ctx, method, srv.URL+path, strings.NewReader(body))
+		req.Header.Set("X-Flowbench-Key", testKey)
+		req.Header.Set("X-Flowbench", "1")
+		req.Header.Set("X-NetBird-User", "alice@example.com")
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	// send, read a little, then leave (like closing the tab)
+	ctx, leave := context.WithCancel(context.Background())
+	res := do(ctx, "POST", "/api/chats/"+ch.ID+"/messages", `{"content":"hi","model":"m:1b","workflow":"w"}`)
+	buf := make([]byte, 64)
+	res.Body.Read(buf)
+	leave()
+	res.Body.Close()
+	time.Sleep(150 * time.Millisecond)
+
+	// still writing; another tab attaches and gets the text so far
+	var got struct {
+		Writing bool `json:"writing"`
+	}
+	json.Unmarshal(call(t, h, "GET", "/api/chats/"+ch.ID, "alice@example.com", nil, "").Body.Bytes(), &got)
+	if !got.Writing {
+		t.Fatal("the answer stopped when the browser left")
+	}
+	if rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/rewind", "alice@example.com", strings.NewReader(`{"keep":0}`), "application/json"); rec.Code != 409 {
+		t.Fatalf("rewind while writing: %d", rec.Code)
+	}
+	live := do(context.Background(), "GET", "/api/chats/"+ch.ID+"/live", "")
+	defer live.Body.Close()
+	dec := json.NewDecoder(live.Body)
+	var snap struct {
+		Type    string `json:"type"`
+		Content string `json:"content"`
+	}
+	if err := dec.Decode(&snap); err != nil || snap.Type != "snapshot" || !strings.Contains(snap.Content, "x") {
+		t.Fatalf("snapshot: %+v %v", snap, err)
+	}
+	close(finish)
+	var ev struct {
+		Type string `json:"type"`
+	}
+	for dec.Decode(&ev) == nil && ev.Type != "done" {
+	}
+	if ev.Type != "done" {
+		t.Fatalf("last event %q", ev.Type)
+	}
+	var final store.Chat
+	json.Unmarshal(call(t, h, "GET", "/api/chats/"+ch.ID, "alice@example.com", nil, "").Body.Bytes(), &final)
+	if len(final.Messages) != 2 || !strings.HasSuffix(final.Messages[1].Content, "end") || final.Messages[1].Error != "" {
+		t.Fatalf("saved answer: %+v", final.Messages)
+	}
+	if rec := call(t, h, "GET", "/api/chats/"+ch.ID+"/live", "alice@example.com", nil, ""); rec.Code != 204 {
+		t.Fatalf("live after done: %d", rec.Code)
+	}
+}
+
+func TestChatStop(t *testing.T) {
+	fo := slowOllama(t, make(chan struct{})) // never finishes by itself
+	st, _ := store.Open(t.TempDir(), "", store.UserIDFor("boss@example.com"))
+	st.WriteWorkflow("w", []byte(`{"1": {"class_type": "CLIPTextEncode", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}}}`))
+	c, _ := comfy.New("http://127.0.0.1:1")
+	oc, _ := ollama.New(fo.URL)
+	s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Ollama: oc}, c, st)
+	h := s.Handler()
+	var ch store.Chat
+	json.Unmarshal(call(t, h, "POST", "/api/chats", "alice@example.com", strings.NewReader(`{"model":"m:1b","workflow":"w"}`), "application/json").Body.Bytes(), &ch)
+	done := make(chan string)
+	go func() {
+		rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/messages", "alice@example.com", strings.NewReader(`{"content":"hi","model":"m:1b","workflow":"w"}`), "application/json")
+		done <- rec.Body.String()
+	}()
+	time.Sleep(150 * time.Millisecond)
+	call(t, h, "POST", "/api/chats/"+ch.ID+"/stop", "alice@example.com", nil, "")
+	select {
+	case body := <-done:
+		if !strings.Contains(body, `"type":"error"`) || !strings.Contains(body, "stopped") {
+			t.Fatalf("stream end: %s", body[max(0, len(body)-200):])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not end the answer")
+	}
+	var final store.Chat
+	json.Unmarshal(call(t, h, "GET", "/api/chats/"+ch.ID, "alice@example.com", nil, "").Body.Bytes(), &final)
+	if len(final.Messages) != 2 || final.Messages[1].Error != "stopped" || !strings.Contains(final.Messages[1].Content, "x") {
+		t.Fatalf("stopped answer: %+v", final.Messages)
 	}
 }
