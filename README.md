@@ -10,6 +10,7 @@ exact settings used, and side-by-side comparison. Made for trying out many workf
 * 🧩 **Any workflow** – ComfyUI's *Export (API)* JSON, or simply a PNG that ComfyUI generated (the workflow is read from it)
 * 🏷️ **Inputs from node titles** – `in:prompt`, `in:seed`, `in:ref2?` … or pick them in the built-in input editor
 * 🎛️ **Proper form fields** – text, numbers with ranges, dropdowns with the models/samplers your ComfyUI actually has, random seeds
+* 🎵 **Images, video and audio** – results of any kind; songs get a player with waveform (e.g. ACE-Step, YuE in ComfyUI)
 * 🖼️ **Image library** – upload many photos once, group them in sets (e.g. one per person), pick them for image inputs
 * ➖ **Optional images** – leave `in:ref3?` empty and the image node, and whatever depends on it, is removed before queueing
 * 📜 **Run history** – every result with its values, the exact prompt sent to ComfyUI, notes and stars; rerun or load the settings back
