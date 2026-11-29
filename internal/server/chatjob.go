@@ -33,7 +33,8 @@ type chatJob struct {
 	model    string
 	started  time.Time
 	cancel   context.CancelFunc
-	generate bool // run the values block when the answer is done
+	generate bool        // run the values block when the answer is done
+	images   []convImage // the image numbering the model saw (for "_images")
 
 	mu       sync.Mutex
 	thinking strings.Builder
@@ -160,7 +161,7 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		withAnswer := *ch
 		withAnswer.Messages = append(append([]store.ChatMessage{}, ch.Messages...), msg)
-		runs, rerr := s.startChatRun(rctx, data, &withAnswer, msg.Content)
+		runs, rerr := s.startChatRun(rctx, data, &withAnswer, msg.Content, j.images)
 		rcancel()
 		for _, run := range runs {
 			msg.Runs = append(msg.Runs, run.ID)

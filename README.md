@@ -11,14 +11,15 @@ exact settings used, and side-by-side comparison. Made for trying out many workf
 * 🏷️ **Inputs from node titles** – `in:prompt`, `in:seed`, `in:ref2?` … or pick them in the built-in input editor
 * 🎛️ **Proper form fields** – text, numbers with ranges, dropdowns with the models/samplers your ComfyUI actually has, random seeds
 * 🎵 **Images, video and audio** – results of any kind, songs get a player with waveform; audio files work as inputs too (LoadAudio), e.g. to restyle or vary a clip
-* 🖼️ **Image library** – upload many photos once, group them in sets (e.g. one per person), pick them for image inputs
+* 🖼️ **Image library** – upload many photos once (each shows up at once with a progress bar), group them in sets (e.g. one per person), pick them for image inputs
 * ➖ **Optional images** – leave `in:ref3?` empty and the image node, and whatever depends on it, is removed before queueing
 * 📜 **Run history** – every result with its values, the exact prompt sent to ComfyUI, notes and stars; rerun or load the settings back; select several (or all shown) to compare or delete them at once
 * ⚖️ **Compare** – up to four runs side by side, differing settings highlighted
 * 💬 **Prompt assistant** (optional, with a local [Ollama](https://ollama.com)) – the *Assist* tab: describe a rough idea,
   attach reference images, and a language model asks about anything unclear, then writes detailed values for the chosen
   workflow (prompt, lyrics, size …) and **generates right away** – the result appears in the conversation and is shown
-  to the model with your next message, so "darker, and closer" just works. Switch off *auto-generate* to only get the
+  to the model with your next message, so "darker, and closer" just works. The selected workflow is only the preferred
+  one: attach a photo and ask for a change, and it switches to an editing workflow (results can be edited further). Switch off *auto-generate* to only get the
   values (then *Generate* or *Use in Generate* by hand). It only writes creative fields and leaves sampler settings alone;
   answers keep being written when you leave the page. Not a general chatbot – every conversation is about one workflow.
 * ⚡ **Live progress** via ComfyUI's websocket, batches of up to 50 runs, cancel / stop

@@ -274,6 +274,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 
 	msgs := []ollama.Message{{Role: "system", Content: s.chatSystemPrompt(r.Context(), ch.Workflow, j.generate)}}
 	msgs = append(msgs, chatHistory(ch.Messages, data, model.Has("vision"))...)
+	j.images, _ = conversationImages(ch.Messages, data)
 	req := ollama.ChatRequest{Model: model.Name, Messages: msgs}
 	if model.Has("thinking") {
 		think := body.Think == nil || *body.Think
@@ -302,70 +303,103 @@ func clip(s string, n int) string {
 	return strings.TrimSpace(string(r[:n-1])) + "…"
 }
 
-// chatHistory turns the stored messages into model messages. Attached files are described in the text (so the model
-// knows names and order); images go along as pictures for vision models, the most recent chatMaxImages only.
-func chatHistory(msgs []store.ChatMessage, data *store.UserData, vision bool) []ollama.Message {
-	out := make([]ollama.Message, 0, len(msgs))
-	budget := chatMaxImages
-	imgs := make([][]string, len(msgs))
-	for i := len(msgs) - 1; i >= 0 && vision; i-- {
-		for _, f := range msgs[i].Files {
-			if budget == 0 {
-				break
-			}
-			im, err := data.Library.Get(f)
-			if err != nil || im.Kind == "audio" {
-				continue
-			}
-			if b, err := data.Library.Scaled(im, chatImageSide); err == nil {
-				imgs[i] = append(imgs[i], base64.StdEncoding.EncodeToString(b))
-				budget--
-			}
-		}
+// convImage is an image in the conversation as the model sees it: "image N" – an attachment or a generated result.
+// The same numbering decides which images go into a workflow's image inputs ("_images": [N, …]).
+type convImage struct {
+	N      int
+	Msg    int    // the user message it is shown with
+	LibID  string // attachment: library id
+	RunID  string // result: run and output file
+	File   string
+	Name   string
+	Width  int
+	Height int
+}
+
+func (c convImage) note() string {
+	if c.RunID != "" {
+		return fmt.Sprintf("[image %d: result generated from your values, %d×%d]", c.N, c.Width, c.Height)
 	}
-	// results of runs an answer started go with the next user message (as pictures for vision models)
-	type result struct {
-		note string
-		img  string
-	}
-	results := make([][]result, len(msgs))
-	for i := len(msgs) - 1; i >= 0; i-- {
-		m := msgs[i]
-		if m.Role != "assistant" || i+1 >= len(msgs) {
+	return fmt.Sprintf("[image %d: attached %q, %d×%d]", c.N, c.Name, c.Width, c.Height)
+}
+
+// chatNotes are the bracketed notes for things that are not images (songs, deleted files, failed/running results).
+type chatNote struct {
+	Msg  int
+	Text string
+}
+
+// conversationImages numbers the images in order: with each user message first the results of the answer before it,
+// then the images attached to it. Results of the last answer (no user message after it yet) are not shown yet.
+func conversationImages(msgs []store.ChatMessage, data *store.UserData) ([]convImage, []chatNote) {
+	var imgs []convImage
+	var notes []chatNote
+	nAudio := 0
+	for i, m := range msgs {
+		if m.Role != "user" {
 			continue
 		}
-		for _, id := range m.Runs {
-			run, ok := data.Runs.Get(id)
-			switch {
-			case !ok:
-				results[i+1] = append(results[i+1], result{note: "[a result generated from your values was deleted by the user]"})
-			case run.Status == store.StatusError || run.Status == store.StatusInterrupted:
-				results[i+1] = append(results[i+1], result{note: "[the generation from your values failed: " + clip(run.Error, 200) + "]"})
-			case run.Active():
-				results[i+1] = append(results[i+1], result{note: "[the generation from your values was still running when the user wrote this]"})
-			default:
-				for _, o := range run.Outputs {
-					if o.Kind == "audio" {
-						results[i+1] = append(results[i+1], result{note: "[a song was generated from your values – you cannot hear it; ask how it sounds if the user doesn't say]"})
-						break
-					}
-					if o.Kind != "image" {
-						continue
-					}
-					r := result{note: fmt.Sprintf("[result generated from your values: %d×%d", o.Width, o.Height)}
-					if vision && budget > 0 {
-						if b, err := data.Runs.ScaledOutput(id, o.File, chatImageSide); err == nil {
-							r.img = base64.StdEncoding.EncodeToString(b)
-							budget--
+		if i > 0 && msgs[i-1].Role == "assistant" {
+			for _, id := range msgs[i-1].Runs {
+				run, ok := data.Runs.Get(id)
+				switch {
+				case !ok:
+					notes = append(notes, chatNote{i, "[a result generated from your values was deleted by the user]"})
+				case run.Status == store.StatusError || run.Status == store.StatusInterrupted:
+					notes = append(notes, chatNote{i, "[the generation from your values failed: " + clip(run.Error, 200) + "]"})
+				case run.Active():
+					notes = append(notes, chatNote{i, "[the generation from your values was still running when the user wrote this]"})
+				default:
+					for _, o := range run.Outputs {
+						if o.Kind == "audio" {
+							notes = append(notes, chatNote{i, "[a song was generated from your values – you cannot hear it; ask how it sounds if the user doesn't say]"})
+							break
+						}
+						if o.Kind == "image" {
+							imgs = append(imgs, convImage{N: len(imgs) + 1, Msg: i, RunID: id, File: o.File, Name: run.Workflow, Width: o.Width, Height: o.Height})
+							break // the first image of a run is enough
 						}
 					}
-					results[i+1] = append(results[i+1], r)
-					break // the first image of a run is enough
 				}
 			}
 		}
+		for _, f := range m.Files {
+			im, err := data.Library.Get(f)
+			switch {
+			case err != nil:
+				notes = append(notes, chatNote{i, "[an attached file was deleted from the library]"})
+			case im.Kind == "audio":
+				nAudio++
+				notes = append(notes, chatNote{i, fmt.Sprintf("[attached song %d: %q, %s – you cannot hear it; it can be used as an audio input]", nAudio, im.Name, strings.ToUpper(im.Ext))})
+			default:
+				imgs = append(imgs, convImage{N: len(imgs) + 1, Msg: i, LibID: im.ID, Name: im.Name, Width: im.Width, Height: im.Height})
+			}
+		}
 	}
-	nImage, nAudio := 0, 0
+	return imgs, notes
+}
+
+// chatHistory turns the stored messages into model messages: every image is announced as "image N" in the text of
+// the user message it belongs to; vision models also get the most recent chatMaxImages as pictures.
+func chatHistory(msgs []store.ChatMessage, data *store.UserData, vision bool) []ollama.Message {
+	imgs, notes := conversationImages(msgs, data)
+	pics := map[int]string{} // N -> base64, newest first until the budget is used
+	for k := len(imgs) - 1; k >= 0 && vision && len(pics) < chatMaxImages; k-- {
+		c := imgs[k]
+		var b []byte
+		var err error
+		if c.RunID != "" {
+			b, err = data.Runs.ScaledOutput(c.RunID, c.File, chatImageSide)
+		} else if im, gerr := data.Library.Get(c.LibID); gerr == nil {
+			b, err = data.Library.Scaled(im, chatImageSide)
+		} else {
+			err = gerr
+		}
+		if err == nil {
+			pics[c.N] = base64.StdEncoding.EncodeToString(b)
+		}
+	}
+	out := make([]ollama.Message, 0, len(msgs))
 	for i, m := range msgs {
 		if m.Role == "assistant" {
 			if m.Content == "" {
@@ -374,43 +408,32 @@ func chatHistory(msgs []store.ChatMessage, data *store.UserData, vision bool) []
 			out = append(out, ollama.Message{Role: "assistant", Content: m.Content})
 			continue
 		}
-		var notes []string
-		var resImgs []string
-		for _, r := range results[i] {
-			if r.img != "" {
-				nImage++
-				notes = append(notes, r.note+fmt.Sprintf(", attached as image %d]", nImage))
-				resImgs = append(resImgs, r.img)
-			} else if strings.HasSuffix(r.note, "]") {
-				notes = append(notes, r.note)
-			} else {
-				notes = append(notes, r.note+" – not shown to you]")
+		var lines, images []string
+		for _, n := range notes {
+			if n.Msg == i {
+				lines = append(lines, n.Text)
 			}
 		}
-		for _, f := range m.Files {
-			im, err := data.Library.Get(f)
-			if err != nil {
-				notes = append(notes, "[an attached file was deleted from the library]")
+		for _, c := range imgs {
+			if c.Msg != i {
 				continue
 			}
-			if im.Kind == "audio" {
-				nAudio++
-				notes = append(notes, fmt.Sprintf("[attached song %d: %q, %s – you cannot hear it; it can be used as the workflow's audio input]", nAudio, im.Name, strings.ToUpper(im.Ext)))
-				continue
-			}
-			nImage++
+			note := c.note()
 			switch {
 			case !vision:
-				notes = append(notes, fmt.Sprintf("[attached image %d: %q, %d×%d – this model cannot see images, ask the user to describe it]", nImage, im.Name, im.Width, im.Height))
+				note = strings.TrimSuffix(note, "]") + " – this model cannot see images; ask the user to describe it if it matters]"
+			case pics[c.N] == "":
+				note = strings.TrimSuffix(note, "]") + " – not shown to you any more (too many images)]"
 			default:
-				notes = append(notes, fmt.Sprintf("[attached image %d: %q, %d×%d]", nImage, im.Name, im.Width, im.Height))
+				images = append(images, pics[c.N])
 			}
+			lines = append(lines, note)
 		}
 		text := m.Content
-		if len(notes) > 0 {
-			text = strings.TrimSpace(strings.Join(notes, "\n") + "\n" + text)
+		if len(lines) > 0 {
+			text = strings.TrimSpace(strings.Join(lines, "\n") + "\n" + text)
 		}
-		out = append(out, ollama.Message{Role: "user", Content: text, Images: append(resImgs, imgs[i]...)})
+		out = append(out, ollama.Message{Role: "user", Content: text, Images: images})
 	}
 	return out
 }
@@ -438,8 +461,15 @@ How to work:
 3. When you are ready, write the values as ONE fenced code block with the language "flowbench" containing a JSON object,
    e.g.
 ` + "```flowbench\n{\"prompt\": \"…\"}\n```" + `
-   Use only the field names listed below, valid JSON, numbers as numbers. Fill the creative fields; leave out
-   everything that should keep the workflow's default – technical settings in particular (never seeds or files).
+   Use only the field names of the workflow you use, valid JSON, numbers as numbers. Fill the creative fields; leave
+   out everything that should keep the workflow's default – technical settings in particular (never seeds or files).
+   Choosing the workflow: the user's selected one is PREFERRED, not fixed. When the request needs another one from
+   the list below – e.g. an image should be changed (→ an editing workflow), a song is wanted (→ a music workflow), a
+   larger/sharper version of a result (→ an upscaler) – use that one: add "_workflow": "<exact name>" to the block and
+   say in one short sentence which workflow you use and why. Without "_workflow" the preferred one is used.
+   Pictures for image inputs: images in this conversation are numbered "image 1", "image 2" … (attachments and
+   generated results). Add "_images": [N, …] to say which go into the workflow's image inputs, in the order the
+   inputs are listed. Without it the most recent image is used for each required image input.
    Start from the user's idea only: the workflow's built-in example texts are not shown to you and are not the user's.
    %GENERATE%
 4. After the block, add one or two sentences on the main choices and offer two or three concrete variations. When the
@@ -460,31 +490,206 @@ lyrics in the language the user wants. Be concise outside the final block.
 	prompt := strings.Replace(b.String(), "%GENERATE%", gen, 1)
 	b.Reset()
 	b.WriteString(prompt)
-	if wfName == "" {
-		b.WriteString("\nNo target workflow is selected. Help with the idea and write a general detailed English prompt in the block as {\"prompt\": \"…\"}; suggest that the user picks the workflow they want to use.\n")
-		return b.String()
+	b.WriteString(s.workflowCatalogue(ctx, wfName))
+	return b.String()
+}
+
+// workflowCatalogue lists every usable workflow: the preferred one in detail, the others compactly, plus prompting
+// advice per model family (once, naming the workflows it applies to).
+func (s *Server) workflowCatalogue(ctx context.Context, preferred string) string {
+	files, _ := s.st.Workflows()
+	disabled := s.st.DisabledWorkflows()
+	var b strings.Builder
+	type hint struct {
+		text  string
+		names []string
 	}
-	wf, _, err := s.loadWorkflow(ctx, wfName)
-	if err != nil {
-		fmt.Fprintf(&b, "\nThe target workflow %q could not be loaded (%v). Write a general detailed English prompt as {\"prompt\": \"…\"}.\n", wfName, err)
-		return b.String()
+	var hints []*hint
+	addHint := func(text, name string) {
+		for _, h := range hints {
+			if h.text == text {
+				h.names = append(h.names, name)
+				return
+			}
+		}
+		hints = append(hints, &hint{text, []string{name}})
 	}
-	fmt.Fprintf(&b, "\nTarget workflow: %q\n", wf.Name)
+	var others []string
+	var pref *workflow.Workflow
+	routes := map[string][]string{} // task -> workflow names
+	for _, f := range files {
+		if disabled[f.Name] {
+			continue
+		}
+		wf, _, err := s.loadWorkflow(ctx, f.Name)
+		if err != nil || len(wf.Errors) > 0 {
+			continue
+		}
+		classes := graphClasses(wf)
+		if task := workflowTask(classes, wf); task != "" {
+			routes[task] = append(routes[task], fmt.Sprintf("%q", wf.Name))
+		}
+		for _, h := range modelHints(classes, wf) {
+			addHint(h, wf.Name)
+		}
+		if wf.Name == preferred {
+			pref = wf
+			continue
+		}
+		others = append(others, compactWorkflow(wf, classes))
+	}
+	if len(routes) > 1 {
+		b.WriteString("\nWHICH WORKFLOW – decide this before writing the block:\n")
+		for _, t := range taskOrder {
+			if len(routes[t]) > 0 {
+				fmt.Fprintf(&b, "- %s → %s\n", t, strings.Join(routes[t], " or "))
+			}
+		}
+		b.WriteString("If the right one is not the preferred one, put \"_workflow\": \"<exact name>\" in the block.\n")
+	}
+	b.WriteString("\nWorkflows:\n")
+	if pref != nil {
+		fmt.Fprintf(&b, "PREFERRED (selected by the user): %q – %s\n", pref.Name, workflowLabel(graphClasses(pref), pref))
+		b.WriteString(detailedWorkflow(pref))
+	} else {
+		fmt.Fprintf(&b, "The selected workflow %q is not available – pick a fitting one from the list.\n", preferred)
+	}
+	if len(others) > 0 {
+		b.WriteString("Other workflows you may use instead (with \"_workflow\"):\n" + strings.Join(others, "\n") + "\n")
+	}
+	if len(hints) > 0 {
+		b.WriteString("\nAbout the models:\n")
+		for _, h := range hints {
+			fmt.Fprintf(&b, "- [%s] %s\n", strings.Join(h.names, ", "), h.text)
+		}
+	}
+	return b.String()
+}
+
+func graphClasses(wf *workflow.Workflow) map[string]bool {
 	classes := map[string]bool{}
 	for _, n := range wf.Graph {
 		if c, ok := n["class_type"].(string); ok {
 			classes[c] = true
 		}
 	}
-	var fields, tech, files []string
-	hasNegative, cfgOne := false, false
+	return classes
+}
+
+func hasClass(classes map[string]bool, sub string) bool {
+	for c := range classes {
+		if strings.Contains(strings.ToLower(c), strings.ToLower(sub)) {
+			return true
+		}
+	}
+	return false
+}
+
+// task groups for the routing table at the top of the catalogue
+var taskOrder = []string{
+	"the user wants a NEW image from a description",
+	"the user wants an existing image changed (an attached image or a generated result: add/remove/change something, other clothes, style, background …)",
+	"the user wants a bigger / sharper version of an image",
+	"the user wants a song or music",
+	"the user wants a song based on a given song",
+}
+
+func workflowTask(classes map[string]bool, wf *workflow.Workflow) string {
+	images, audio := 0, 0
+	for _, in := range wf.Inputs {
+		switch in.Kind {
+		case "image":
+			images++
+		case "audio":
+			audio++
+		}
+	}
+	upscale := hasClass(classes, "SeedVR2") || hasClass(classes, "UpscaleModel")
+	music := hasClass(classes, "AceStep") || hasClass(classes, "YuE")
+	switch {
+	case music && audio > 0:
+		return taskOrder[4]
+	case music:
+		return taskOrder[3]
+	case images > 0 && hasClass(classes, "QwenImage"):
+		return taskOrder[1]
+	case images > 0 && upscale:
+		return taskOrder[2]
+	case images == 0 && audio == 0 && !music:
+		return taskOrder[0]
+	}
+	return ""
+}
+
+// workflowLabel says in a few words what a workflow does.
+func workflowLabel(classes map[string]bool, wf *workflow.Workflow) string {
+	images, audio := 0, 0
+	for _, in := range wf.Inputs {
+		switch in.Kind {
+		case "image":
+			images++
+		case "audio":
+			audio++
+		}
+	}
+	upscale := hasClass(classes, "SeedVR2") || hasClass(classes, "UpscaleModel")
+	switch {
+	case hasClass(classes, "AceStep") && audio > 0:
+		return "music from a reference song (ACE-Step)"
+	case hasClass(classes, "AceStep"):
+		return "music / songs (ACE-Step)"
+	case hasClass(classes, "YuE") && audio > 0:
+		return "song with vocals on the melody of a given song (YuE)"
+	case hasClass(classes, "YuE"):
+		return "songs with vocals (YuE)"
+	case hasClass(classes, "QwenImage") && images > 0:
+		return "image editing: changes the given image(s) as instructed (Qwen-Image)"
+	case hasClass(classes, "QwenImage") && upscale:
+		return "text to image, then upscaled (Qwen-Image)"
+	case hasClass(classes, "QwenImage"):
+		return "text to image (Qwen-Image)"
+	case upscale && images > 0:
+		return "upscaler: makes a given image larger and sharper"
+	case images > 0:
+		return "takes images"
+	}
+	return "generates from the fields below"
+}
+
+func fileInputs(wf *workflow.Workflow) string {
+	var f []string
 	for _, in := range wf.Inputs {
 		if workflow.IsFileKind(in.Kind) {
-			f := fmt.Sprintf("- %s (%s%s)", in.Name, in.Kind, map[bool]string{true: ", optional", false: ""}[in.Optional])
-			files = append(files, f)
+			f = append(f, fmt.Sprintf("%s (%s%s)", in.Name, in.Kind, map[bool]string{true: ", optional", false: ""}[in.Optional]))
+		}
+	}
+	return strings.Join(f, ", ")
+}
+
+func compactWorkflow(wf *workflow.Workflow, classes map[string]bool) string {
+	var fields []string
+	for _, in := range wf.Inputs {
+		if workflow.IsFileKind(in.Kind) || in.Kind == "seed" || technicalInput(in) {
 			continue
 		}
-		if in.Kind == "seed" {
+		fields = append(fields, describeInputShort(in))
+	}
+	line := fmt.Sprintf("- %q – %s", wf.Name, workflowLabel(classes, wf))
+	if fi := fileInputs(wf); fi != "" {
+		line += "; image/audio inputs: " + fi
+	}
+	if len(fields) > 0 {
+		line += "; fields: " + strings.Join(fields, "; ")
+	}
+	return line
+}
+
+func detailedWorkflow(wf *workflow.Workflow) string {
+	var b strings.Builder
+	var fields, tech []string
+	hasNegative, cfgOne := false, false
+	for _, in := range wf.Inputs {
+		if workflow.IsFileKind(in.Kind) || in.Kind == "seed" {
 			continue
 		}
 		if strings.Contains(strings.ToLower(in.Name), "neg") {
@@ -494,30 +699,30 @@ lyrics in the language the user wants. Be concise outside the final block.
 			cfgOne = true
 		}
 		if technicalInput(in) {
-			tech = append(tech, "- "+describeInput(in))
+			tech = append(tech, "  - "+describeInput(in))
 		} else {
-			fields = append(fields, "- "+describeInput(in))
+			fields = append(fields, "  - "+describeInput(in))
 		}
 	}
 	if len(fields) == 0 {
-		b.WriteString("This workflow has no creative fields to fill – explain that to the user.\n")
+		b.WriteString("  It has no creative fields to fill.\n")
 	} else {
-		b.WriteString("Creative fields – fill these (name – type – what it sets – workflow default for numbers/choices):\n" + strings.Join(fields, "\n") + "\n")
+		b.WriteString("  Creative fields – fill these (name – type – what it sets – default for numbers/choices):\n" + strings.Join(fields, "\n") + "\n")
 	}
 	if len(tech) > 0 {
-		b.WriteString("Technical settings – leave them out of the block (they are tuned for this workflow) unless the user explicitly asks to change one:\n" + strings.Join(tech, "\n") + "\n")
+		b.WriteString("  Technical settings – leave them out unless the user explicitly asks to change one:\n" + strings.Join(tech, "\n") + "\n")
 	}
-	if len(files) > 0 {
-		b.WriteString("File inputs (filled from the files attached in this chat, in the order they were attached, when the user sends your values to the form):\n" + strings.Join(files, "\n") + "\n")
+	if fi := fileInputs(wf); fi != "" {
+		b.WriteString("  Image/audio inputs: " + fi + "\n")
 	}
-	if hasNegative && cfgOne {
-		b.WriteString("There is a negative prompt field, but CFG is 1, so it has no effect – leave it out (never raise CFG for it); put everything into the positive description.\n")
-	} else if hasNegative {
-		b.WriteString("There is a negative prompt field: fill it with short, concrete things to avoid (e.g. artefacts, unwanted objects, styles) – not a long generic list.\n")
-	} else {
-		b.WriteString("There is no negative prompt field in this workflow – don't write one; put everything into the positive description (describe what you want, not what you don't).\n")
+	switch {
+	case hasNegative && cfgOne:
+		b.WriteString("  Its negative prompt field has no effect (CFG is 1) – leave it out and never raise CFG for it.\n")
+	case hasNegative:
+		b.WriteString("  Negative prompt: short, concrete things to avoid – not a long generic list.\n")
+	default:
+		b.WriteString("  No negative prompt field – describe what you want, not what you don't.\n")
 	}
-	b.WriteString(modelHints(classes, wf))
 	return b.String()
 }
 
@@ -540,6 +745,30 @@ func technicalInput(in workflow.Input) bool {
 		}
 	}
 	return false
+}
+
+// describeInputShort is the one-line form used in the catalogue of other workflows.
+func describeInputShort(in workflow.Input) string {
+	switch in.Kind {
+	case "textarea", "text":
+		return in.Name + " (text)"
+	case "int", "float":
+		r := ""
+		if in.Min != nil && in.Max != nil {
+			r = fmt.Sprintf(" %g–%g", *in.Min, *in.Max)
+		}
+		if in.Default != nil {
+			r += fmt.Sprintf(", default %v", in.Default)
+		}
+		return in.Name + " (number" + r + ")"
+	case "select":
+		opts := in.Options
+		if len(opts) > 8 {
+			opts = opts[:8]
+		}
+		return in.Name + " (one of " + strings.Join(opts, "/") + ")"
+	}
+	return in.Name + " (" + in.Kind + ")"
 }
 
 func describeInput(in workflow.Input) string {
@@ -589,15 +818,8 @@ func describeInput(in workflow.Input) string {
 }
 
 // modelHints adds prompting advice for model families recognised from the workflow's node types.
-func modelHints(classes map[string]bool, wf *workflow.Workflow) string {
-	has := func(sub string) bool {
-		for c := range classes {
-			if strings.Contains(strings.ToLower(c), strings.ToLower(sub)) {
-				return true
-			}
-		}
-		return false
-	}
+func modelHints(classes map[string]bool, wf *workflow.Workflow) []string {
+	has := func(sub string) bool { return hasClass(classes, sub) }
 	images := 0
 	for _, in := range wf.Inputs {
 		if in.Kind == "image" {
@@ -607,7 +829,7 @@ func modelHints(classes map[string]bool, wf *workflow.Workflow) string {
 	var h []string
 	switch {
 	case has("AceStep"):
-		h = append(h, `This is ACE-Step (music generation). The style/tags field is a comma-separated description: genre and subgenre, mood,
+		h = append(h, `ACE-Step (music generation): The style/tags field is a comma-separated description: genre and subgenre, mood,
   key instruments, vocal type and gender (or "instrumental"), tempo feel, era, production/mix character – about 8–20 tags.
   Lyrics: section tags in square brackets on their own lines ([Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge], [Outro],
   [Instrumental]), short singable lines, a chorus that repeats; for an instrumental write only "[Instrumental]".
@@ -618,7 +840,7 @@ func modelHints(classes map[string]bool, wf *workflow.Workflow) string {
   should describe the target style and the lyrics; ask what should change compared with the clip.`)
 		}
 	case has("YuE"):
-		h = append(h, `This is YuE (song generation with vocals). The style field is a short comma-separated description: genre, mood,
+		h = append(h, `YuE (songs with vocals): The style field is a short comma-separated description: genre, mood,
   instruments, vocal type and gender, tempo feel. Lyrics in sections marked [verse], [chorus], [bridge], [outro] on their
   own lines; keep lines short. Song length should fit the lyrics.`)
 		if has("SheetSage") {
@@ -628,24 +850,22 @@ func modelHints(classes map[string]bool, wf *workflow.Workflow) string {
 		if len(wf.Inputs) > 0 && has("QwenImage") {
 			h = append(h, `The image is generated and then upscaled; describe the image as for Qwen-Image below.`)
 		} else {
-			h = append(h, `This is an upscaler: it has hardly anything to describe. Help choose the image and settings.`)
+			h = append(h, `Upscaler: hardly anything to describe – choose the image (with "_images").`)
 		}
 	}
 	if has("QwenImage") {
 		if images > 0 {
-			h = append(h, `This is Qwen-Image editing: the prompt is an instruction that says what to change in the input image(s) and what to
-  keep (identity, pose, background …). Refer to the inputs as "image 1", "image 2" … in the order of the file inputs above.
+			h = append(h, `Qwen-Image editing: the prompt is an instruction that says what to change in the input image(s) and what to
+  keep (identity, pose, background …). In the prompt, refer to its inputs in their order as "image 1", "image 2" … (the
+  first image input is "image 1" there, whatever its number in this conversation).
   Be specific about the result: new clothing, setting, style, lighting, expression, text.`)
 		} else {
-			h = append(h, `This is Qwen-Image (text to image). It understands long natural-language descriptions far better than tag lists:
+			h = append(h, `Qwen-Image (text to image): It understands long natural-language descriptions far better than tag lists:
   write flowing English sentences (about 80–200 words) covering the subject and its details, action/pose, setting and
   background, composition and camera (shot type, angle, lens), lighting, colours, mood and the style or medium
   (photo, illustration, 3D …). Text that should appear in the image goes in double quotes, with where it appears.
   Width/height (if present) should match the composition (e.g. portrait vs. landscape) and stay within the allowed range.`)
 		}
 	}
-	if len(h) == 0 {
-		return ""
-	}
-	return "\nAbout the model in this workflow:\n- " + strings.Join(h, "\n- ") + "\n"
+	return h
 }

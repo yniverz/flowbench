@@ -104,7 +104,7 @@ func TestChat(t *testing.T) {
 		t.Fatalf("request to ollama: %v", req)
 	}
 	user := msgs[1].(map[string]any)
-	if imgs, _ := user["images"].([]any); len(imgs) != 1 || !strings.Contains(user["content"].(string), "attached image 1") {
+	if imgs, _ := user["images"].([]any); len(imgs) != 1 || !strings.Contains(user["content"].(string), "[image 1: attached") {
 		t.Fatalf("image not sent: %v", user["content"])
 	}
 
@@ -128,7 +128,7 @@ func TestChat(t *testing.T) {
 	}
 	var sum []store.ChatSummary
 	json.Unmarshal(call(t, h, "GET", "/api/chats", "alice@example.com", nil, "").Body.Bytes(), &sum)
-	if !strings.Contains(req["messages"].([]any)[0].(map[string]any)["content"].(string), `Target workflow: "w"`) {
+	if !strings.Contains(req["messages"].([]any)[0].(map[string]any)["content"].(string), `PREFERRED (selected by the user): "w"`) {
 		t.Fatal("system prompt without the target workflow")
 	}
 	if rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/messages", "alice@example.com", strings.NewReader(`{"content":"x","model":"blind:3b","workflow":""}`), "application/json"); rec.Code != 400 {

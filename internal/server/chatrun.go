@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -136,17 +138,28 @@ func chatFiles(msgs []store.ChatMessage) []string {
 }
 
 // startChatRun runs the values block of an answer. It returns nil runs and no error when there is no block.
-func (s *Server) startChatRun(ctx context.Context, data *store.UserData, ch *store.Chat, content string) ([]store.Run, error) {
+// imgs is the image numbering the model saw ("image N"); "_workflow" and "_images" in the block choose workflow and
+// pictures, otherwise the chat's (preferred) workflow and the most recent image(s) are used.
+func (s *Server) startChatRun(ctx context.Context, data *store.UserData, ch *store.Chat, content string, imgs []convImage) ([]store.Run, error) {
 	block := valuesBlock(content)
 	if block == nil {
 		return nil, nil
 	}
-	if s.st.WorkflowDisabled(ch.Workflow) {
-		return nil, fmt.Errorf("workflow %q is deactivated", ch.Workflow)
+	name := ch.Workflow
+	if w, ok := block["_workflow"].(string); ok && strings.TrimSpace(w) != "" {
+		name = strings.TrimSpace(w)
+	} else if w, ok := block["workflow"].(string); ok && strings.TrimSpace(w) != "" {
+		// small models drop the underscore; accept it when it names a workflow rather than a field
+		if _, err := s.st.ReadWorkflow(strings.TrimSpace(w)); err == nil {
+			name = strings.TrimSpace(w)
+		}
 	}
-	wf, info, err := s.loadWorkflow(ctx, ch.Workflow)
+	if s.st.WorkflowDisabled(name) {
+		return nil, fmt.Errorf("workflow %q is deactivated", name)
+	}
+	wf, info, err := s.loadWorkflow(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("workflow %q: %w", name, err)
 	}
 	values, _ := chatRunValues(wf, block)
 	req := submitRequest{Workflow: wf.Name, Values: values, Images: map[string]string{}, Count: 1, Chat: ch.ID}
@@ -158,24 +171,83 @@ func (s *Server) startChatRun(ctx context.Context, data *store.UserData, ch *sto
 			req.Random = append(req.Random, in.Name) // a new image every time
 		}
 	}
-	// attached files fill the file inputs of the same kind, in order
-	files := chatFiles(ch.Messages)
-	used := map[string]bool{}
-	for _, in := range wf.Inputs {
-		if !workflow.IsFileKind(in.Kind) {
-			continue
+
+	// pictures: the numbers the model chose, else the most recent image for each required image input
+	var picks []convImage
+	if list, ok := block["_images"].([]any); ok {
+		for _, v := range list {
+			n, err := numberOf(v)
+			if err != nil || int(n) < 1 || int(n) > len(imgs) {
+				return nil, fmt.Errorf("there is no image %v in this conversation", v)
+			}
+			picks = append(picks, imgs[int(n)-1])
 		}
-		for _, f := range files {
-			if im, err := data.Library.Get(f); err == nil && im.Kind == in.Kind && !used[f] {
-				req.Images[in.Name], used[f] = f, true
-				break
+	} else {
+		required := 0
+		for _, in := range wf.Inputs {
+			if in.Kind == "image" && !in.Optional {
+				required++
 			}
 		}
-		if req.Images[in.Name] == "" && !in.Optional {
-			return nil, fmt.Errorf("%q needs an %s – attach one in the chat", in.Name, in.Kind)
+		if required > len(imgs) {
+			required = len(imgs)
+		}
+		picks = imgs[len(imgs)-required:]
+	}
+	k := 0
+	for _, in := range wf.Inputs {
+		if in.Kind != "image" {
+			continue
+		}
+		if k < len(picks) {
+			id, err := s.chatImageToLibrary(data, picks[k])
+			if err != nil {
+				return nil, err
+			}
+			req.Images[in.Name] = id
+			k++
+		} else if !in.Optional {
+			return nil, fmt.Errorf("%q needs an image – attach one in the chat", in.Name)
+		}
+	}
+	// songs: the attached audio files, in order
+	var songs []string
+	for _, f := range chatFiles(ch.Messages) {
+		if im, err := data.Library.Get(f); err == nil && im.Kind == "audio" {
+			songs = append(songs, f)
+		}
+	}
+	for _, in := range wf.Inputs {
+		if in.Kind != "audio" {
+			continue
+		}
+		if len(songs) > 0 {
+			req.Images[in.Name], songs = songs[0], songs[1:]
+		} else if !in.Optional {
+			return nil, fmt.Errorf("%q needs a song – attach one in the chat", in.Name)
 		}
 	}
 	return s.run.submit(ctx, data, wf, req, info)
+}
+
+// chatImageToLibrary returns the library id of a conversation image; a generated result is added to the library
+// (set "chat") first, since workflow inputs come from the library.
+func (s *Server) chatImageToLibrary(data *store.UserData, c convImage) (string, error) {
+	if c.LibID != "" {
+		if _, err := data.Library.Get(c.LibID); err != nil {
+			return "", fmt.Errorf("image %d was deleted from the library", c.N)
+		}
+		return c.LibID, nil
+	}
+	b, err := os.ReadFile(filepath.Join(data.Runs.Dir(c.RunID), c.File))
+	if err != nil {
+		return "", fmt.Errorf("image %d (a result) is no longer available", c.N)
+	}
+	im, err := data.Library.Add(c.Name+"-"+c.RunID+"-"+c.File, "chat", b, "run:"+c.RunID)
+	if err != nil {
+		return "", err
+	}
+	return im.ID, nil
 }
 
 // chatRunMessage runs the values block of message n again (the "Generate" button).
@@ -201,7 +273,8 @@ func (s *Server) chatRunMessage(w http.ResponseWriter, r *http.Request) {
 	upto.Messages = ch.Messages[:n+1]
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	runs, err := s.startChatRun(ctx, data, &upto, ch.Messages[n].Content)
+	imgs, _ := conversationImages(upto.Messages, data)
+	runs, err := s.startChatRun(ctx, data, &upto, ch.Messages[n].Content, imgs)
 	if err == nil && runs == nil {
 		err = errors.New("this answer has no values to generate from")
 	}

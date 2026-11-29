@@ -302,6 +302,9 @@ function libVisual(im) {
 function slotFor(wf, inp, fs) {
   const id = fs.images[inp.name];
   const item = id && libItem(id);
+  const where = `slot:${wf.name}:${inp.name}`;
+  const up = uploadsFor(where)[0];
+  if (up) return uploadTile(up, "slot filled");
   const slot = el("button", { type: "button", class: "slot" + (item ? " filled" : ""), title: inp.label || inp.name,
     onclick: () => openPicker(inp.name, inp.kind, (im) => { fs.images[inp.name] = im.id; saveForms(); renderForm(); }) });
   if (item) {
@@ -318,7 +321,7 @@ function slotFor(wf, inp, fs) {
     e.preventDefault(); slot.classList.remove("drag");
     const files = [...e.dataTransfer.files].filter((f) => fileMatches(f, inp.kind));
     if (!files.length) return;
-    const added = await uploadImages(files, S.libSet);
+    const added = await uploadImages(files.slice(0, 1), S.libSet, where);
     if (added.length) { fs.images[inp.name] = added[0].id; saveForms(); renderForm(); }
   });
   return slot;
@@ -752,9 +755,9 @@ function renderLibrary() {
   $("#lib-sets").replaceChildren(...setChips(S.libSet, (v) => { S.libSet = v; store.set("libSet", v); renderLibrary(); }));
   if (S.libSet && S.libSet !== "\u0000" && !$("#lib-set").value) $("#lib-set").value = S.libSet;
   const items = libFiltered(S.libSet);
-  $("#lib-empty").hidden = S.library.length > 0;
+  $("#lib-empty").hidden = S.library.length > 0 || S.uploads.size > 0;
   for (const id of [...S.libSel]) if (!libItem(id)) S.libSel.delete(id);
-  $("#lib-grid").replaceChildren(...items.map((im) => {
+  $("#lib-grid").replaceChildren(...uploadsFor().map((u) => uploadTile(u, "thumb")), ...items.map((im) => {
     const dims = itemKind(im) === "audio" ? "audio" : `${im.width}×${im.height}`;
     const t = el("div", { class: "thumb" + (S.libSel.has(im.id) ? " sel" : ""), title: `${im.name} · ${dims}${im.set ? " · " + im.set : ""}`,
       onclick: () => openLightbox(im) },
@@ -778,19 +781,87 @@ function openLightbox(im) {
     el("p", { class: "muted" }, `${audio ? (im.ext || "").toUpperCase() : `${im.width} × ${im.height}`} · ${(im.size / 1048576).toFixed(1)} MB · set: ${im.set || "none"}${im.source ? " · from " + im.source : ""}`)));
 }
 
-async function uploadImages(files, set) {
+// ---------- uploads: every file shows up at once (preview + progress bar) wherever it was dropped ----------
+// where: "library", "chat", "picker" or "slot:<workflow>:<input>" – the library always shows all uploads.
+S.uploads = new Map(); // id -> {id, name, kind, url, pct, where, result}
+S.upSeq = 0;
+S.uploadHooks = new Set(); // extra views (an open picker) that show uploads
+
+function xhrUpload(file, set, onProgress) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    if (set && set !== "\u0000") fd.append("set", set);
+    const x = new XMLHttpRequest(); // fetch() can't report upload progress
+    x.open("POST", "/api/library");
+    x.setRequestHeader("X-Flowbench", "1");
+    x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    x.onload = () => {
+      let d = null;
+      try { d = JSON.parse(x.responseText); } catch { /* not json */ }
+      if (x.status >= 200 && x.status < 300) resolve(d || {});
+      else reject(new Error((d && d.error) || `${x.status} ${x.statusText}`));
+    };
+    x.onerror = () => reject(new Error("connection lost"));
+    x.send(fd);
+  });
+}
+
+function uploadsFor(where) { return [...S.uploads.values()].filter((u) => !where || u.where === where); }
+
+// uploadTile is the placeholder of a file being uploaded
+function uploadTile(u, cls) {
+  const ext = (u.name.split(".").pop() || "").toUpperCase();
+  const box = el("div", { class: cls + " uploading", dataset: { upload: u.id }, title: u.name },
+    u.url ? el("img", { src: u.url, alt: "" }) : el("div", { class: "lib-audio" }, el("span", { class: "fmt" }, "♪ " + ext)),
+    el("div", { class: "up-label" }), el("div", { class: "up-bar" }, el("i")));
+  paintTile(box, u);
+  return box;
+}
+function paintTile(box, u) {
+  $(".up-bar > i", box).style.width = Math.round(u.pct * 100) + "%";
+  $(".up-label", box).textContent = u.pct >= 1 ? "processing…" : Math.round(u.pct * 100) + " %";
+}
+function paintUpload(u) { for (const box of $$(`[data-upload="${u.id}"]`)) paintTile(box, u); }
+
+// uploadsChanged redraws the views that show placeholders (added or finished uploads)
+function uploadsChanged() {
+  if ($("#view-library").classList.contains("active")) renderLibrary();
+  if (S.me.chat) renderChatFiles();
+  if ([...S.uploads.values()].some((u) => u.where.startsWith("slot:")) || $(".slot.uploading")) renderForm();
+  for (const fn of [...S.uploadHooks]) fn();
+}
+
+// uploadImages uploads files (three at a time) and returns the library items in the order of the files
+async function uploadImages(files, set, where = "library") {
   if (!files.length) return [];
-  const fd = new FormData();
-  files.forEach((f) => fd.append("file", f, f.name));
-  if (set && set !== "\u0000") fd.append("set", set);
-  toast(`Uploading ${files.length} file${files.length > 1 ? "s" : ""}…`);
-  try {
-    const res = await api("POST", "/api/library", fd);
-    (res.errors || []).forEach((e) => toast(e, true));
-    await loadLibrary();
-    if (res.added && res.added.length) toast(`${res.added.length} file${res.added.length > 1 ? "s" : ""} in the library`);
-    return res.added || [];
-  } catch (e) { toast(e.message, true); return []; }
+  const jobs = files.map((f) => {
+    const kind = f.type.startsWith("image/") ? "image" : "audio";
+    const u = { id: "up" + ++S.upSeq, name: f.name, kind, url: kind === "image" ? URL.createObjectURL(f) : "", pct: 0, where, file: f, result: null };
+    S.uploads.set(u.id, u);
+    return u;
+  });
+  uploadsChanged();
+  const errors = [];
+  let next = 0;
+  await Promise.all([0, 1, 2].map(async () => {
+    while (next < jobs.length) {
+      const u = jobs[next++];
+      try {
+        const res = await xhrUpload(u.file, set, (p) => { u.pct = p; paintUpload(u); });
+        (res.errors || []).forEach((e) => errors.push(e));
+        u.result = (res.added || [])[0] || null;
+      } catch (e) { errors.push(`${u.name}: ${e.message}`); }
+      u.pct = 1; paintUpload(u);
+    }
+  }));
+  errors.forEach((e) => toast(e, true));
+  await loadLibrary(); // the real items are there now – then the placeholders go
+  for (const u of jobs) { S.uploads.delete(u.id); if (u.url) setTimeout(() => URL.revokeObjectURL(u.url), 5000); }
+  uploadsChanged();
+  const added = jobs.map((u) => u.result).filter(Boolean);
+  if (added.length > 1) toast(`${added.length} files in the library`);
+  return added;
 }
 
 function dropZone(zone, onFiles) {
@@ -798,8 +869,8 @@ function dropZone(zone, onFiles) {
   zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
   zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("drag"); onFiles([...e.dataTransfer.files]); });
 }
-dropZone($("#lib-drop"), (files) => uploadImages(files.filter((f) => fileMatches(f, "image") || fileMatches(f, "audio")), $("#lib-set").value.trim()));
-$("#lib-file").addEventListener("change", (e) => { uploadImages([...e.target.files], $("#lib-set").value.trim()); e.target.value = ""; });
+dropZone($("#lib-drop"), (files) => uploadImages(files.filter((f) => fileMatches(f, "image") || fileMatches(f, "audio")), $("#lib-set").value.trim(), "library"));
+$("#lib-file").addEventListener("change", (e) => { uploadImages([...e.target.files], $("#lib-set").value.trim(), "library"); e.target.value = ""; });
 $("#lib-delete").addEventListener("click", async () => {
   const ids = [...S.libSel];
   if (!confirm(`Delete ${ids.length} file(s) from the library? Runs that used them keep their results.`)) return;
@@ -824,25 +895,27 @@ function openPicker(slotName, kind, onPick, opts = {}) {
   const render = () => {
     chips.replaceChildren(...setChips(set, (v) => { set = v; render(); }));
     const items = libFiltered(set).filter(ofKind);
-    grid.replaceChildren(...items.map((im) => el("button", { class: "thumb" + (picked.has(im.id) ? " sel" : ""), title: im.name,
+    grid.replaceChildren(...uploadsFor("picker").map((u) => uploadTile(u, "thumb")), ...items.map((im) => el("button", { class: "thumb" + (picked.has(im.id) ? " sel" : ""), title: im.name,
       onclick: (e) => {
         onPick(im);
         if (!opts.multi) { closeModal(); return; }
         picked.add(im.id); e.currentTarget.classList.add("sel");
       } },
       libVisual(im), el("div", { class: "cap" }, im.name))));
-    if (!items.length) grid.append(el("p", { class: "muted" }, `No ${noun}s here yet – upload some above.`));
+    if (!items.length && !uploadsFor("picker").length) grid.append(el("p", { class: "muted" }, `No ${noun}s here yet – upload some above.`));
   };
+  const hook = () => { if (grid.isConnected) render(); else S.uploadHooks.delete(hook); };
+  S.uploadHooks.add(hook);
   const done = (added) => {
     const ok = added.filter(ofKind);
     if (opts.multi) { ok.forEach((im) => { onPick(im); picked.add(im.id); }); render(); return; }
     if (ok.length === 1) { onPick(ok[0]); closeModal(); } else render();
   };
   const file = el("input", { type: "file", accept: kind === "audio" ? "audio/*,.flac,.opus,.m4a" : kind === "any" ? "image/*,audio/*,.flac,.opus,.m4a" : "image/*", multiple: true, hidden: true,
-    onchange: async (e) => done(await uploadImages([...e.target.files], set)) });
+    onchange: async (e) => done(await uploadImages([...e.target.files], set, "picker")) });
   const drop = el("div", { class: "drop" }, el("strong", {}, `Drop ${noun}s`), " or ", el("label", { class: "link" }, "upload", file),
     el("span", { class: "muted" }, set && set !== "\u0000" ? ` into set "${set}"` : ""));
-  dropZone(drop, async (files) => done(await uploadImages(files.filter((f) => kind === "any" ? fileMatches(f, "image") || fileMatches(f, "audio") : fileMatches(f, kind)), set)));
+  dropZone(drop, async (files) => done(await uploadImages(files.filter((f) => kind === "any" ? fileMatches(f, "image") || fileMatches(f, "audio") : fileMatches(f, kind)), set, "picker")));
   render();
   openModal(opts.multi ? `Attach files to ${slotName}` : `Pick an ${noun} for "${slotName}"`, el("div", {}, drop,
     opts.multi ? el("p", { class: "muted" }, "Click every file you want to attach, then close this window.") : null,
@@ -1145,7 +1218,7 @@ function renderChatFiles() {
     if (!im) return null;
     return el("div", { class: "chat-file", title: im.name }, libVisual(im),
       el("button", { type: "button", class: "x", title: "Remove", onclick: () => { C.files = C.files.filter((x) => x !== id); renderChatFiles(); } }, "×"));
-  }));
+  }), ...uploadsFor("chat").map((u) => uploadTile(u, "chat-file")));
   chatHint();
 }
 
@@ -1413,23 +1486,30 @@ function codeBlock(lang, body, complete) {
   return el("pre", {}, el("code", {}, body));
 }
 
+// blockWf: the workflow a values block is for – the one the model chose ("_workflow") or the preferred one
+const blockWf = (values) => runnableWf(typeof values._workflow === "string" && values._workflow ? values._workflow : $("#chat-wf").value);
+
 function valuesCard(values) {
-  const wf = runnableWf($("#chat-wf").value);
-  const rows = Object.entries(values).map(([k, v]) => {
+  const wf = blockWf(values);
+  const switched = typeof values._workflow === "string" && values._workflow && values._workflow !== $("#chat-wf").value;
+  const rows = Object.entries(values).filter(([k]) => !k.startsWith("_")).map(([k, v]) => {
     const known = !wf || wf.inputs.some((i) => i.name === k && !isFileKind(i.kind));
     const long = typeof v === "string" && v.length > 50;
     return el("tr", { class: known ? "" : "unknown", title: known ? "" : "not a field of this workflow – ignored" },
       el("td", {}, k), el("td", { class: long ? "long" : "" }, typeof v === "string" ? v : JSON.stringify(v)));
   });
+  if (Array.isArray(values._images)) rows.unshift(el("tr", {}, el("td", {}, "pictures"), el("td", {}, values._images.map((n) => "image " + n).join(", "))));
+  if (values._count > 1) rows.unshift(el("tr", {}, el("td", {}, "variations"), el("td", {}, String(values._count))));
   const at = C.mdMsg; // the answer this card belongs to (null while it is being written)
   const ran = at && (at.m.runs || []).length;
   return el("div", { class: "values" },
-    el("div", { class: "values-head" }, el("strong", {}, wf ? `Values for ${wf.name}` : "Values"),
+    el("div", { class: "values-head" }, el("strong", {}, wf ? `Values for ${wf.name}` : `Workflow "${values._workflow || $("#chat-wf").value}" is not available`),
+      switched && wf ? el("span", { class: "tag", title: "The assistant chose this workflow instead of the selected one" }, "chosen by the assistant") : null,
       el("span", { class: "spacer" }),
       at ? el("button", { class: "small" + (ran ? " ghost" : " primary"), disabled: !wf, title: ran ? "Generate once more with these values (new seed)" : "Generate with these values – the result appears here",
         onclick: (e) => generateFrom(at.i, e.currentTarget) }, ran ? "Generate again" : "Generate") : null,
       el("button", { class: "small ghost", onclick: () => { navigator.clipboard.writeText(JSON.stringify(values, null, 2)).then(() => toast("Copied"), () => toast("Copy failed", true)); } }, "Copy"),
-      el("button", { class: "small ghost", disabled: !wf, title: wf ? "Fill the Generate form with these values (to edit them there)" : "Pick a workflow above first", onclick: () => useValues(values) }, "Use in Generate")),
+      el("button", { class: "small ghost", disabled: !wf, title: wf ? "Fill the Generate form with these values (to edit them there)" : "This workflow isn't available", onclick: () => useValues(values) }, "Use in Generate")),
     el("table", { class: "kv" }, rows));
 }
 
@@ -1478,7 +1558,7 @@ function chatRunCard(id) {
   }
   if (img || aud) {
     box.append(el("div", { class: "chat-run-meta" },
-      el("span", {}, [img ? `${img.width}×${img.height}` : fileExt(aud), dur(r)].filter(Boolean).join(" · ")),
+      el("span", { title: r.workflow }, [r.workflow, img ? `${img.width}×${img.height}` : fileExt(aud), dur(r)].filter(Boolean).join(" · ")),
       el("span", { class: "spacer" }),
       el("button", { type: "button", class: "small ghost", onclick: () => openRun(r.id) }, "Details")));
   }
@@ -1493,9 +1573,26 @@ function updateChatRun(r) {
 }
 
 // useValues fills the target workflow's form with the values and the chat's attached files.
-function useValues(values) {
-  const wf = runnableWf($("#chat-wf").value);
-  if (!wf) { toast("Pick a workflow above first", true); return; }
+// chatImages numbers the conversation's images like the server does for the model ("image N"): with each message of
+// the user first the results of the answer before it, then the images attached to it
+function chatImages(msgs) {
+  const out = [];
+  msgs.forEach((m, i) => {
+    if (m.role !== "user") return;
+    const prev = msgs[i - 1];
+    if (prev && prev.role === "assistant") for (const id of prev.runs || []) {
+      const r = S.runs.get(id);
+      const n = r && r.status === "done" ? (r.outputs || []).findIndex((o) => o.kind === "image") : -1;
+      if (n >= 0) out.push({ run: r, n });
+    }
+    for (const id of m.files || []) { const im = libItem(id); if (im && itemKind(im) === "image") out.push({ lib: id }); }
+  });
+  return out;
+}
+
+async function useValues(values) {
+  const wf = blockWf(values);
+  if (!wf) { toast("This workflow isn't available", true); return; }
   const fs = formState(wf.name);
   const filled = [], skipped = [];
   for (const inp of wf.inputs) {
@@ -1515,13 +1612,23 @@ function useValues(values) {
     fs.values[inp.name] = v;
     filled.push(inp.name);
   }
-  // attached files go into the file inputs of the same kind, in the order they were attached
-  const files = [];
-  for (const m of (C.cur && C.cur.messages) || []) for (const id of m.files || []) if (libItem(id) && !files.includes(id)) files.push(id);
-  for (const kind of ["image", "audio"]) {
-    const ids = files.filter((id) => itemKind(libItem(id)) === kind);
-    wf.inputs.filter((i) => i.kind === kind).forEach((inp, k) => { if (ids[k]) { fs.images[inp.name] = ids[k]; filled.push(inp.name); } });
+  // pictures: the ones the assistant chose ("_images"), else the most recent image for each required image input
+  const imgs = chatImages((C.cur && C.cur.messages) || []);
+  const imageInputs = wf.inputs.filter((i) => i.kind === "image");
+  let picks = Array.isArray(values._images) ? values._images.map((n) => imgs[Number(n) - 1]).filter(Boolean)
+    : imgs.slice(Math.max(0, imgs.length - imageInputs.filter((i) => !i.optional).length));
+  for (const [k, inp] of imageInputs.entries()) {
+    const p = picks[k];
+    if (!p) continue;
+    let id = p.lib;
+    if (!id) { const im = await outputToLibrary(p.run, p.n); if (!im) continue; id = im.id; } // a result: into the library first
+    fs.images[inp.name] = id;
+    filled.push(inp.name);
   }
+  // songs: the attached audio files, in order
+  const songs = [];
+  for (const m of (C.cur && C.cur.messages) || []) for (const id of m.files || []) { const im = libItem(id); if (im && itemKind(im) === "audio" && !songs.includes(id)) songs.push(id); }
+  wf.inputs.filter((i) => i.kind === "audio").forEach((inp, k) => { if (songs[k]) { fs.images[inp.name] = songs[k]; filled.push(inp.name); } });
   if (C.cur) fs.chat = C.cur.id; // runs from this form can be refined in the same chat
   saveForms();
   S.wf = wf.name;
@@ -1619,6 +1726,7 @@ async function finishLive(chatId) {
   clearInterval(C.liveTimer); C.liveTimer = null;
   $("#chat-stop").hidden = true;
   if (C.openThink.delete("live")) C.openThink.add(String(C.cur.messages.length - 1));
+  if ((C.cur.messages[C.cur.messages.length - 1] || {}).runs) loadLibrary(); // results used as inputs land in the library
   refreshChatStatus();
   chatHint();
   renderChatLog();
@@ -1691,7 +1799,7 @@ $("#chat-input").addEventListener("paste", async (e) => {
   const files = [...(e.clipboardData && e.clipboardData.files) || []].filter((f) => fileMatches(f, "image"));
   if (!files.length) return;
   e.preventDefault();
-  addChatFiles(await uploadImages(files, "chat"));
+  addChatFiles(await uploadImages(files, "chat", "chat"));
 });
 // the whole conversation (log + input) takes dropped images; a counter keeps the overlay from flickering over children
 {
@@ -1707,7 +1815,7 @@ $("#chat-input").addEventListener("paste", async (e) => {
     const all = [...e.dataTransfer.files];
     const imgs = all.filter((f) => fileMatches(f, "image"));
     if (imgs.length < all.length) toast("Only images can be attached here – the models can't hear audio", true);
-    if (imgs.length) addChatFiles(await uploadImages(imgs, "chat"));
+    if (imgs.length) addChatFiles(await uploadImages(imgs, "chat", "chat"));
   });
 }
 // a file dropped next to a drop zone must not make the browser leave the page to show it
@@ -1781,7 +1889,8 @@ function connectEvents() {
   }
   applyRole();
   const allowed = (v) => v === "generate" || v === "library" || (v === "chat" && S.me.chat) || (S.me.admin && (v === "workflows" || (v === "users" && S.me.multi_user)));
-  const startView = allowed(store.get("view", "generate")) ? store.get("view", "generate") : "generate";
+  const first = S.me.chat ? "chat" : "generate"; // Assist is the first tab when it is enabled
+  const startView = allowed(store.get("view", first)) ? store.get("view", first) : first;
   showView(startView); // right away, so the remembered tab doesn't flash in late
   await Promise.all([loadLibrary(), loadWorkflows(), loadRuns()]);
   renderForm();

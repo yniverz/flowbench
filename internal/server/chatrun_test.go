@@ -52,6 +52,8 @@ func fakeComfy(t *testing.T) (*httptest.Server, func() []map[string]any) {
 			n := len(prompts)
 			mu.Unlock()
 			io.WriteString(w, `{"prompt_id":"p`+string(rune('0'+n))+`","number":1}`)
+		case "/upload/image":
+			io.WriteString(w, `{"name":"x.png","subfolder":"flowbench","type":"input"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -127,7 +129,7 @@ func TestResultGoesBackToTheModel(t *testing.T) {
 	}
 	h := chatHistory(msgs, u, true)
 	last := h[len(h)-1]
-	if len(last.Images) != 1 || !strings.Contains(last.Content, "result generated from your values") || !strings.HasSuffix(last.Content, "darker please") {
+	if len(last.Images) != 1 || !strings.Contains(last.Content, "[image 1: result generated from your values") || !strings.HasSuffix(last.Content, "darker please") {
 		t.Fatalf("last user message: %q, %d images", last.Content, len(last.Images))
 	}
 	if len(h[0].Images) != 0 {
@@ -135,7 +137,7 @@ func TestResultGoesBackToTheModel(t *testing.T) {
 	}
 	// without vision: only a note
 	h = chatHistory(msgs, u, false)
-	if len(h[len(h)-1].Images) != 0 || !strings.Contains(h[len(h)-1].Content, "not shown to you") {
+	if len(h[len(h)-1].Images) != 0 || !strings.Contains(h[len(h)-1].Content, "cannot see images") {
 		t.Fatalf("no-vision note: %q", h[len(h)-1].Content)
 	}
 }
@@ -152,5 +154,67 @@ func TestSystemPromptHasNoExamplePrompt(t *testing.T) {
 	}
 	if !strings.Contains(p, `default: "1328"`) {
 		t.Fatalf("numeric default missing:\n%s", p)
+	}
+}
+
+func TestChatSwitchesWorkflowAndPicksImages(t *testing.T) {
+	fc, prompts := fakeComfy(t)
+	st, _ := store.Open(t.TempDir(), "", store.UserIDFor("boss@example.com"))
+	st.WriteWorkflow("t2i", []byte(`{"1": {"class_type": "CLIPTextEncode", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+		"2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+	st.WriteWorkflow("edit", []byte(`{"1": {"class_type": "LoadImage", "_meta": {"title": "in:image"}, "inputs": {"image": "a.png"}},
+		"2": {"class_type": "CLIPTextEncode", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+		"3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+	c, _ := comfy.New(fc.URL)
+	s := New(Config{Title: "t"}, c, st)
+	u, _ := st.User(store.LocalUserID)
+
+	// image 1 = an attachment, image 2 = a result of the first answer
+	att, err := u.Library.Add("photo.png", "", pngBytes(t, color.RGBA{1, 2, 3, 255}), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := "20261129-120000-abcdef"
+	u.Runs.Create(&store.Run{ID: runID, Workflow: "t2i", Status: store.StatusQueued})
+	o, _ := u.Runs.WriteOutput(runID, 1, "2", "out.png", pngBytes(t, color.RGBA{200, 0, 0, 255}))
+	u.Runs.Update(runID, true, func(r *store.Run) { r.Status = store.StatusDone; r.Outputs = []store.Output{o} })
+	ch := &store.Chat{ID: "20261129-120100-abcdef", Workflow: "t2i", Messages: []store.ChatMessage{
+		{Role: "user", Content: "like this", Files: []string{att.ID}},
+		{Role: "assistant", Content: "```flowbench\n{\"prompt\":\"a cat\"}\n```", Runs: []string{runID}},
+		{Role: "user", Content: "put a hat on the cat in the result"},
+	}}
+	imgs, _ := conversationImages(ch.Messages, u)
+	if len(imgs) != 2 || imgs[0].LibID != att.ID || imgs[1].RunID != runID {
+		t.Fatalf("numbering: %+v", imgs)
+	}
+	// the model switches to the edit workflow and picks the result (image 2)
+	answer := "Switching to edit.\n```flowbench\n{\"_workflow\": \"edit\", \"_images\": [2], \"prompt\": \"add a hat\"}\n```"
+	runs, err := s.startChatRun(context.Background(), u, ch, answer, imgs)
+	if err != nil || len(runs) != 1 || runs[0].Workflow != "edit" {
+		t.Fatalf("runs %+v err %v", runs, err)
+	}
+	libID := runs[0].Images["image"]
+	im, err := u.Library.Get(libID)
+	if err != nil || im.Source != "run:"+runID || im.Set != "chat" {
+		t.Fatalf("input image: %+v %v", im, err)
+	}
+	if p := prompts(); p[len(p)-1]["2"].(map[string]any)["inputs"].(map[string]any)["text"] != "add a hat" {
+		t.Fatalf("prompt: %v", p[len(p)-1])
+	}
+	// without _images the most recent image is used; a wrong number is refused; unknown workflows too
+	runs, _ = s.startChatRun(context.Background(), u, ch, "```flowbench\n{\"_workflow\": \"edit\", \"prompt\": \"x\"}\n```", imgs)
+	if runs[0].Images["image"] != libID {
+		t.Fatal("default should be the most recent image (the result)")
+	}
+	if _, err := s.startChatRun(context.Background(), u, ch, "```flowbench\n{\"_workflow\": \"edit\", \"_images\": [7]}\n```", imgs); err == nil {
+		t.Fatal("image 7 does not exist")
+	}
+	if _, err := s.startChatRun(context.Background(), u, ch, "```flowbench\n{\"_workflow\": \"nope\"}\n```", imgs); err == nil {
+		t.Fatal("unknown workflow accepted")
+	}
+	// the catalogue offers the other workflow
+	p := s.workflowCatalogue(context.Background(), "t2i")
+	if !strings.Contains(p, `PREFERRED (selected by the user): "t2i"`) || !strings.Contains(p, `- "edit"`) || !strings.Contains(p, "image (image)") {
+		t.Fatalf("catalogue:\n%s", p)
 	}
 }
