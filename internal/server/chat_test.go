@@ -17,6 +17,18 @@ import (
 	"github.com/yniverz/flowbench/internal/store"
 )
 
+// blockFor answers like a well-behaved model: a values block for the workflow the system prompt says the user selected.
+func blockFor(req map[string]any) string {
+	sys, _ := req["messages"].([]any)[0].(map[string]any)["content"].(string)
+	name := ""
+	if i := strings.Index(sys, `SELECTED by the user: "`); i >= 0 {
+		rest := sys[i+len(`SELECTED by the user: "`):]
+		name = rest[:strings.Index(rest, `"`)]
+	}
+	b, _ := json.Marshal("```flowbench\n{\"_workflow\": \"" + name + "\", \"_images\": [], \"prompt\": \"a cat\"}\n```")
+	return string(b)
+}
+
 // fakeOllama answers /api/tags, /api/show and a streamed /api/chat, and records the last chat request.
 func fakeOllama(t *testing.T) (*httptest.Server, func() map[string]any) {
 	var mu sync.Mutex
@@ -46,7 +58,7 @@ func fakeOllama(t *testing.T) (*httptest.Server, func() map[string]any) {
 			for _, l := range []string{
 				`{"message":{"role":"assistant","content":"","thinking":"hmm"},"done":false}`,
 				`{"message":{"role":"assistant","content":"Here you go:\n"},"done":false}`,
-				"{\"message\":{\"role\":\"assistant\",\"content\":\"```flowbench\\n{\\\"prompt\\\": \\\"a cat\\\"}\\n```\"},\"done\":false}",
+				"{\"message\":{\"role\":\"assistant\",\"content\":" + blockFor(req) + "},\"done\":false}",
 				`{"message":{"role":"assistant","content":""},"done":true}`,
 			} {
 				io.WriteString(w, l+"\n")
@@ -128,7 +140,7 @@ func TestChat(t *testing.T) {
 	}
 	var sum []store.ChatSummary
 	json.Unmarshal(call(t, h, "GET", "/api/chats", "alice@example.com", nil, "").Body.Bytes(), &sum)
-	if !strings.Contains(req["messages"].([]any)[0].(map[string]any)["content"].(string), `PREFERRED (selected by the user): "w"`) {
+	if !strings.Contains(req["messages"].([]any)[0].(map[string]any)["content"].(string), `SELECTED by the user: "w"`) {
 		t.Fatal("system prompt without the target workflow")
 	}
 	if rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/messages", "alice@example.com", strings.NewReader(`{"content":"x","model":"blind:3b","workflow":""}`), "application/json"); rec.Code != 400 {

@@ -201,10 +201,10 @@ func TestChatSwitchesWorkflowAndPicksImages(t *testing.T) {
 	if p := prompts(); p[len(p)-1]["2"].(map[string]any)["inputs"].(map[string]any)["text"] != "add a hat" {
 		t.Fatalf("prompt: %v", p[len(p)-1])
 	}
-	// without _images the most recent image is used; a wrong number is refused; unknown workflows too
+	// without _images the user's own attachment is used, not the newer result; a wrong number is refused; unknown workflows too
 	runs, _ = s.startChatRun(context.Background(), u, ch, "```flowbench\n{\"_workflow\": \"edit\", \"prompt\": \"x\"}\n```", imgs)
-	if runs[0].Images["image"] != libID {
-		t.Fatal("default should be the most recent image (the result)")
+	if runs[0].Images["image"] != att.ID {
+		t.Fatal("fallback should be the user's attachment, not the generated result")
 	}
 	if _, err := s.startChatRun(context.Background(), u, ch, "```flowbench\n{\"_workflow\": \"edit\", \"_images\": [7]}\n```", imgs); err == nil {
 		t.Fatal("image 7 does not exist")
@@ -214,7 +214,120 @@ func TestChatSwitchesWorkflowAndPicksImages(t *testing.T) {
 	}
 	// the catalogue offers the other workflow
 	p := s.workflowCatalogue(context.Background(), "t2i")
-	if !strings.Contains(p, `PREFERRED (selected by the user): "t2i"`) || !strings.Contains(p, `- "edit"`) || !strings.Contains(p, "image (image)") {
+	if !strings.Contains(p, `SELECTED by the user: "t2i"`) || !strings.Contains(p, `- "edit"`) || !strings.Contains(p, "image (image)") {
 		t.Fatalf("catalogue:\n%s", p)
+	}
+}
+
+func TestNoWorkflowRules(t *testing.T) {
+	// without "_workflow" the selected workflow runs – flowbench has no built-in routing rules
+	fo, _ := fakeOllama(t) // answers with a block that names no workflow
+	fc, _ := fakeComfy(t)
+	st, _ := store.Open(t.TempDir(), "", store.UserIDFor("boss@example.com"))
+	st.WriteWorkflow("t2i", []byte(`{"1": {"class_type": "TextEncodeQwenImage21", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+		"2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+	st.WriteWorkflow("edit", []byte(`{"1": {"class_type": "LoadImage", "_meta": {"title": "in:image"}, "inputs": {"image": "a.png"}},
+		"2": {"class_type": "TextEncodeQwenImage21", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+		"3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+	c, _ := comfy.New(fc.URL)
+	oc, _ := ollama.New(fo.URL)
+	s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Ollama: oc}, c, st)
+	h := s.Handler()
+	img := upload(t, h, "alice@example.com", pngBytes(t, color.RGBA{5, 6, 7, 255}))
+	var ch store.Chat
+	json.Unmarshal(call(t, h, "POST", "/api/chats", "alice@example.com", strings.NewReader(`{"model":"seer:9b","workflow":"t2i"}`), "application/json").Body.Bytes(), &ch)
+	call(t, h, "POST", "/api/chats/"+ch.ID+"/messages", "alice@example.com",
+		strings.NewReader(`{"content":"change this","files":["`+img+`"],"model":"seer:9b","workflow":"t2i"}`), "application/json")
+	json.Unmarshal(call(t, h, "GET", "/api/chats/"+ch.ID, "alice@example.com", nil, "").Body.Bytes(), &ch)
+	var run store.Run
+	json.Unmarshal(call(t, h, "GET", "/api/runs/"+ch.Messages[1].Runs[0], "alice@example.com", nil, "").Body.Bytes(), &run)
+	if run.Workflow != "t2i" {
+		t.Fatalf("run workflow %q", run.Workflow)
+	}
+	p := s.chatSystemPrompt(context.Background(), "t2i", true)
+	if strings.Contains(p, "WHICH WORKFLOW") || !strings.Contains(p, `"_workflow": "<exact name>"`) || !strings.Contains(p, `SELECTED by the user: "t2i"`) {
+		t.Fatalf("system prompt:\n%s", p)
+	}
+}
+
+func TestAsksQuestions(t *testing.T) {
+	asking := "A few questions:\n\n1. **Fabric:** Do you want it red?\n2. **Pose:** Standing or sitting?\n\n```flowbench\n{\"prompt\":\"x\"}\n```"
+	if !asksQuestions(asking) {
+		t.Fatal("numbered questions before the block not detected")
+	}
+	done := "Here you go:\n```flowbench\n{\"prompt\":\"x\"}\n```\nVariations:\n1. Want snow?\n2. Or night?"
+	if asksQuestions(done) {
+		t.Fatal("variation questions after the block must not hold back the generation")
+	}
+	if asksQuestions("Is this what you want?\n```flowbench\n{}\n```") {
+		t.Fatal("a single question is not a question round")
+	}
+}
+
+// scriptedOllama answers each chat request with the next scripted text and records the requests.
+func scriptedOllama(t *testing.T, answers ...string) (*httptest.Server, func() []map[string]any) {
+	var mu sync.Mutex
+	var reqs []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			io.WriteString(w, `{"models":[{"name":"m:9b","size":1}]}`)
+		case "/api/show":
+			io.WriteString(w, `{"capabilities":["completion","vision"]}`)
+		case "/api/chat":
+			var req map[string]any
+			json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			reqs = append(reqs, req)
+			a := answers[min(len(reqs), len(answers))-1]
+			mu.Unlock()
+			b, _ := json.Marshal(a)
+			io.WriteString(w, `{"message":{"content":`+string(b)+`},"done":false}`+"\n"+`{"message":{"content":""},"done":true}`+"\n")
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []map[string]any { mu.Lock(); defer mu.Unlock(); return reqs }
+}
+
+func TestWrongBlockIsCorrected(t *testing.T) {
+	wrong := "Here.\n```flowbench\n{\"_workflow\": \"t2i\", \"_images\": [1], \"prompt\": \"a hat\"}\n```"
+	right := "Editing your photo.\n```flowbench\n{\"_workflow\": \"edit\", \"_images\": [1], \"prompt\": \"add a hat\"}\n```"
+	fo, reqs := scriptedOllama(t, wrong, right)
+	fc, _ := fakeComfy(t)
+	st, _ := store.Open(t.TempDir(), "", store.UserIDFor("boss@example.com"))
+	st.WriteWorkflow("t2i", []byte(`{"1": {"class_type": "TextEncodeQwenImage21", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+		"2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+	st.WriteWorkflow("edit", []byte(`{"1": {"class_type": "LoadImage", "_meta": {"title": "in:image"}, "inputs": {"image": "a.png"}},
+		"2": {"class_type": "TextEncodeQwenImage21", "_meta": {"title": "in:prompt"}, "inputs": {"text": "x"}},
+		"3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}`))
+	c, _ := comfy.New(fc.URL)
+	oc, _ := ollama.New(fo.URL)
+	s := New(Config{Title: "t", ProxyKey: testKey, UserHeader: "X-NetBird-User", Ollama: oc}, c, st)
+	h := s.Handler()
+	img := upload(t, h, "alice@example.com", pngBytes(t, color.RGBA{5, 6, 7, 255}))
+	var ch store.Chat
+	json.Unmarshal(call(t, h, "POST", "/api/chats", "alice@example.com", strings.NewReader(`{"model":"m:9b","workflow":"t2i"}`), "application/json").Body.Bytes(), &ch)
+	rec := call(t, h, "POST", "/api/chats/"+ch.ID+"/messages", "alice@example.com",
+		strings.NewReader(`{"content":"put a hat on it","files":["`+img+`"],"model":"m:9b","workflow":"t2i"}`), "application/json")
+	if !strings.Contains(rec.Body.String(), `"type":"reset"`) {
+		t.Fatalf("no correction round: %s", rec.Body)
+	}
+	r := reqs()
+	if len(r) != 2 {
+		t.Fatalf("%d requests to the model", len(r))
+	}
+	msgs := r[1]["messages"].([]any)
+	note := msgs[len(msgs)-1].(map[string]any)["content"].(string)
+	if !strings.Contains(note, `"t2i" takes no images`) || !strings.Contains(note, `"edit" (image inputs: image)`) {
+		t.Fatalf("correction note: %s", note)
+	}
+	json.Unmarshal(call(t, h, "GET", "/api/chats/"+ch.ID, "alice@example.com", nil, "").Body.Bytes(), &ch)
+	if len(ch.Messages) != 2 || !strings.HasPrefix(ch.Messages[1].Content, "Editing your photo") {
+		t.Fatalf("stored answer: %+v", ch.Messages)
+	}
+	var run store.Run
+	json.Unmarshal(call(t, h, "GET", "/api/runs/"+ch.Messages[1].Runs[0], "alice@example.com", nil, "").Body.Bytes(), &run)
+	if run.Workflow != "edit" || run.Images["image"] != img {
+		t.Fatalf("run %q %v", run.Workflow, run.Images)
 	}
 }

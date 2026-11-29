@@ -42,6 +42,7 @@ type chatJob struct {
 	firstAt  time.Time // first token (thinking or content) – before that the model may still be loading
 	contAt   time.Time // first content token – thinking ends here
 	stopped  bool
+	revising string    // why the answer is being written again (shown while it is)
 	final    *jobEvent // set when finished
 	subs     map[chan jobEvent]struct{}
 }
@@ -65,6 +66,11 @@ func (j *chatJob) publish(ev jobEvent) {
 		if j.contAt.IsZero() {
 			j.contAt = now
 		}
+	case "reset": // the answer is written again (corrected) – start over
+		j.thinking.Reset()
+		j.content.Reset()
+		j.firstAt, j.contAt = time.Time{}, time.Time{}
+		j.revising = ev.Text
 	default:
 		j.final = &ev
 	}
@@ -96,6 +102,9 @@ func (j *chatJob) subscribe() (map[string]any, chan jobEvent) {
 	}
 	if !j.contAt.IsZero() {
 		snap["content_at"] = j.contAt
+	}
+	if j.revising != "" {
+		snap["revising"] = j.revising
 	}
 	if j.final != nil {
 		return snap, nil
@@ -134,15 +143,34 @@ func newChatJob(model string) (*chatJob, context.Context) {
 // The caller has reserved key in chatJobs with this job.
 func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *store.UserData, ch *store.Chat, req ollama.ChatRequest) {
 	defer j.cancel()
-	err := s.cfg.Ollama.Chat(ctx, req, func(c ollama.Chunk) error {
-		if c.Thinking != "" {
-			j.publish(jobEvent{Type: "thinking", Text: c.Thinking})
+	var err error
+	for attempt := 0; ; attempt++ {
+		err = s.cfg.Ollama.Chat(ctx, req, func(c ollama.Chunk) error {
+			if c.Thinking != "" {
+				j.publish(jobEvent{Type: "thinking", Text: c.Thinking})
+			}
+			if c.Content != "" {
+				j.publish(jobEvent{Type: "content", Text: c.Content})
+			}
+			return nil
+		})
+		if err != nil || attempt >= 2 {
+			break
 		}
-		if c.Content != "" {
-			j.publish(jobEvent{Type: "content", Text: c.Content})
+		j.mu.Lock()
+		answer, stopped := j.content.String(), j.stopped
+		j.mu.Unlock()
+		problem := s.checkBlock(ctx, ch, answer, j.images)
+		if problem == "" || stopped {
+			break
 		}
-		return nil
-	})
+		// tell the model what doesn't fit and let it write the answer again; the user sees only the corrected one
+		req.Messages = append(req.Messages,
+			ollama.Message{Role: "assistant", Content: answer},
+			ollama.Message{Role: "user", Content: "[flowbench check – not from the user] Your values can't be run: " + problem +
+				" Decide again what the user wants and write your whole answer again with fitting \"_workflow\" and \"_images\". The user doesn't see this note and your first answer – don't mention either, write as if answering for the first time."})
+		j.publish(jobEvent{Type: "reset", Text: problem})
+	}
 	j.mu.Lock()
 	msg := store.ChatMessage{Role: "assistant", Content: strings.TrimSpace(j.content.String()), Thinking: strings.TrimSpace(j.thinking.String()),
 		Model: j.model, At: time.Now().UTC()}
@@ -156,7 +184,11 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 	case err != nil:
 		msg.Error = err.Error()
 	}
-	if msg.Error == "" && j.generate {
+	asking := msg.Error == "" && j.generate && asksQuestions(msg.Content) && valuesBlock(msg.Content) != nil
+	if asking {
+		msg.RunSkipped = "not generated yet – the assistant is still asking questions; answer them, or press Generate to use these values now"
+	}
+	if msg.Error == "" && j.generate && !asking {
 		// the answer is complete: start the generation from its values (if it has a block)
 		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		withAnswer := *ch

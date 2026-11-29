@@ -145,7 +145,7 @@ func (s *Server) startChatRun(ctx context.Context, data *store.UserData, ch *sto
 	if block == nil {
 		return nil, nil
 	}
-	name := ch.Workflow
+	name := ch.Workflow // when the block names none (it should)
 	if w, ok := block["_workflow"].(string); ok && strings.TrimSpace(w) != "" {
 		name = strings.TrimSpace(w)
 	} else if w, ok := block["workflow"].(string); ok && strings.TrimSpace(w) != "" {
@@ -183,16 +183,28 @@ func (s *Server) startChatRun(ctx context.Context, data *store.UserData, ch *sto
 			picks = append(picks, imgs[int(n)-1])
 		}
 	} else {
+		// the block should say; if it doesn't, the user's own attachments come first (newest first), results after
 		required := 0
 		for _, in := range wf.Inputs {
 			if in.Kind == "image" && !in.Optional {
 				required++
 			}
 		}
-		if required > len(imgs) {
-			required = len(imgs)
+		var ordered []convImage
+		for k := len(imgs) - 1; k >= 0; k-- {
+			if imgs[k].LibID != "" {
+				ordered = append(ordered, imgs[k])
+			}
 		}
-		picks = imgs[len(imgs)-required:]
+		for k := len(imgs) - 1; k >= 0; k-- {
+			if imgs[k].RunID != "" {
+				ordered = append(ordered, imgs[k])
+			}
+		}
+		if required > len(ordered) {
+			required = len(ordered)
+		}
+		picks = ordered[:required]
 	}
 	k := 0
 	for _, in := range wf.Inputs {
@@ -250,6 +262,120 @@ func (s *Server) chatImageToLibrary(data *store.UserData, c convImage) (string, 
 	return im.ID, nil
 }
 
+// checkBlock compares an answer's values block with the workflow it names – the facts the workflows declare, no
+// routing rules – and returns what doesn't fit ("" when it fits or there is no block).
+func (s *Server) checkBlock(ctx context.Context, ch *store.Chat, content string, imgs []convImage) string {
+	block := valuesBlock(content)
+	if block == nil {
+		return ""
+	}
+	files, _ := s.st.Workflows()
+	type info struct {
+		name           string
+		images, needed int
+		inputs         []string
+	}
+	var all []info
+	for _, f := range files {
+		if s.st.WorkflowDisabled(f.Name) {
+			continue
+		}
+		wf, _, err := s.loadWorkflow(ctx, f.Name)
+		if err != nil || len(wf.Errors) > 0 {
+			continue
+		}
+		in := info{name: wf.Name}
+		for _, x := range wf.Inputs {
+			if x.Kind == "image" {
+				in.images++
+				in.inputs = append(in.inputs, x.Name)
+				if !x.Optional {
+					in.needed++
+				}
+			}
+		}
+		all = append(all, in)
+	}
+	takers := func() string {
+		var t []string
+		for _, w := range all {
+			if w.images > 0 {
+				t = append(t, fmt.Sprintf("%q (image inputs: %s)", w.name, strings.Join(w.inputs, ", ")))
+			}
+		}
+		if len(t) == 0 {
+			return "none of the workflows takes images"
+		}
+		return "workflows that take images: " + strings.Join(t, "; ")
+	}
+	imageList := func() string {
+		if len(imgs) == 0 {
+			return "there are no images in this conversation"
+		}
+		var l []string
+		for _, c := range imgs {
+			who := "attached by the user"
+			if c.RunID != "" {
+				who = "a result you generated"
+			}
+			l = append(l, fmt.Sprintf("image %d = %s", c.N, who))
+		}
+		return strings.Join(l, ", ")
+	}
+	name, _ := block["_workflow"].(string)
+	if name == "" {
+		name, _ = block["workflow"].(string)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return `the block has no "_workflow".`
+	}
+	var w *info
+	for i := range all {
+		if all[i].name == name {
+			w = &all[i]
+		}
+	}
+	if w == nil {
+		var names []string
+		for _, x := range all {
+			names = append(names, fmt.Sprintf("%q", x.name))
+		}
+		return fmt.Sprintf("there is no usable workflow named %q (available: %s).", name, strings.Join(names, ", "))
+	}
+	var picked []int
+	if list, ok := block["_images"].([]any); ok {
+		for _, v := range list {
+			n, err := numberOf(v)
+			if err != nil || int(n) < 1 || int(n) > len(imgs) {
+				return fmt.Sprintf("\"_images\" lists %v, which is not an image of this conversation (%s).", v, imageList())
+			}
+			picked = append(picked, int(n))
+		}
+	}
+	switch {
+	case w.images == 0 && len(picked) > 0:
+		return fmt.Sprintf("%q takes no images, but \"_images\" lists %v. If an image should be used, the workflow must be one that takes images (%s); if not, use [].", w.name, picked, takers())
+	case len(picked) < w.needed && len(imgs) > 0:
+		return fmt.Sprintf("%q needs %d image(s) for %s, but \"_images\" lists %d (%s).", w.name, w.needed, strings.Join(w.inputs, ", "), len(picked), imageList())
+	case len(picked) > w.images:
+		return fmt.Sprintf("%q takes only %d image(s) (%s), but \"_images\" lists %d.", w.name, w.images, strings.Join(w.inputs, ", "), len(picked))
+	}
+	return ""
+}
+
+var numberedQuestion = regexp.MustCompile(`(?m)^\s*(\d+[.)]|[-*•])\s.*\?`)
+
+// asksQuestions reports whether the text before the values block still asks the user several questions – then the
+// values are a draft and are not generated automatically.
+func asksQuestions(content string) bool {
+	before := content
+	if i := strings.Index(content, "```"); i >= 0 {
+		before = content[:i]
+	}
+	return len(numberedQuestion.FindAllString(before, -1)) >= 2
+}
+
 // chatRunMessage runs the values block of message n again (the "Generate" button).
 func (s *Server) chatRunMessage(w http.ResponseWriter, r *http.Request) {
 	data := ud(r)
@@ -285,7 +411,7 @@ func (s *Server) chatRunMessage(w http.ResponseWriter, r *http.Request) {
 	for _, run := range runs {
 		ch.Messages[n].Runs = append(ch.Messages[n].Runs, run.ID)
 	}
-	ch.Messages[n].RunError = ""
+	ch.Messages[n].RunError, ch.Messages[n].RunSkipped = "", ""
 	if err := data.Chats.Save(ch); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

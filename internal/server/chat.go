@@ -460,16 +460,16 @@ How to work:
    it (genre, tempo, instruments, vocals, the part they like).
 3. When you are ready, write the values as ONE fenced code block with the language "flowbench" containing a JSON object,
    e.g.
-` + "```flowbench\n{\"prompt\": \"…\"}\n```" + `
+` + "```flowbench\n{\"_workflow\": \"<name>\", \"_images\": [], \"prompt\": \"…\"}\n```" + `
    Use only the field names of the workflow you use, valid JSON, numbers as numbers. Fill the creative fields; leave
    out everything that should keep the workflow's default – technical settings in particular (never seeds or files).
-   Choosing the workflow: the user's selected one is PREFERRED, not fixed. When the request needs another one from
-   the list below – e.g. an image should be changed (→ an editing workflow), a song is wanted (→ a music workflow), a
-   larger/sharper version of a result (→ an upscaler) – use that one: add "_workflow": "<exact name>" to the block and
-   say in one short sentence which workflow you use and why. Without "_workflow" the preferred one is used.
-   Pictures for image inputs: images in this conversation are numbered "image 1", "image 2" … (attachments and
-   generated results). Add "_images": [N, …] to say which go into the workflow's image inputs, in the order the
-   inputs are listed. Without it the most recent image is used for each required image input.
+   Every block MUST contain these two keys first:
+   "_workflow": "<exact name>" – the workflow these values are for. Choose it from the list below by what the user
+     wants and by what each workflow does and which inputs it takes. The user's selected workflow is listed first; it
+     is a suggestion, not a requirement. Say in one short sentence which workflow you use.
+   "_images": [N, …] – which images of this conversation go into that workflow's image inputs, in the order the inputs
+     are listed. The messages number every image ("image 1", "image 2" …) and say whether the user attached it or it
+     is a result you generated – pick the one(s) the user means. Use [] when the workflow takes no images.
    Start from the user's idea only: the workflow's built-in example texts are not shown to you and are not the user's.
    %GENERATE%
 4. After the block, add one or two sentences on the main choices and offer two or three concrete variations. When the
@@ -516,7 +516,6 @@ func (s *Server) workflowCatalogue(ctx context.Context, preferred string) string
 	}
 	var others []string
 	var pref *workflow.Workflow
-	routes := map[string][]string{} // task -> workflow names
 	for _, f := range files {
 		if disabled[f.Name] {
 			continue
@@ -526,9 +525,6 @@ func (s *Server) workflowCatalogue(ctx context.Context, preferred string) string
 			continue
 		}
 		classes := graphClasses(wf)
-		if task := workflowTask(classes, wf); task != "" {
-			routes[task] = append(routes[task], fmt.Sprintf("%q", wf.Name))
-		}
 		for _, h := range modelHints(classes, wf) {
 			addHint(h, wf.Name)
 		}
@@ -538,24 +534,15 @@ func (s *Server) workflowCatalogue(ctx context.Context, preferred string) string
 		}
 		others = append(others, compactWorkflow(wf, classes))
 	}
-	if len(routes) > 1 {
-		b.WriteString("\nWHICH WORKFLOW – decide this before writing the block:\n")
-		for _, t := range taskOrder {
-			if len(routes[t]) > 0 {
-				fmt.Fprintf(&b, "- %s → %s\n", t, strings.Join(routes[t], " or "))
-			}
-		}
-		b.WriteString("If the right one is not the preferred one, put \"_workflow\": \"<exact name>\" in the block.\n")
-	}
 	b.WriteString("\nWorkflows:\n")
 	if pref != nil {
-		fmt.Fprintf(&b, "PREFERRED (selected by the user): %q – %s\n", pref.Name, workflowLabel(graphClasses(pref), pref))
+		fmt.Fprintf(&b, "SELECTED by the user: %q – %s\n", pref.Name, workflowLabel(graphClasses(pref), pref))
 		b.WriteString(detailedWorkflow(pref))
 	} else {
-		fmt.Fprintf(&b, "The selected workflow %q is not available – pick a fitting one from the list.\n", preferred)
+		fmt.Fprintf(&b, "The user's selected workflow %q is not available.\n", preferred)
 	}
 	if len(others) > 0 {
-		b.WriteString("Other workflows you may use instead (with \"_workflow\"):\n" + strings.Join(others, "\n") + "\n")
+		b.WriteString("Other workflows:\n" + strings.Join(others, "\n") + "\n")
 	}
 	if len(hints) > 0 {
 		b.WriteString("\nAbout the models:\n")
@@ -583,42 +570,6 @@ func hasClass(classes map[string]bool, sub string) bool {
 		}
 	}
 	return false
-}
-
-// task groups for the routing table at the top of the catalogue
-var taskOrder = []string{
-	"the user wants a NEW image from a description",
-	"the user wants an existing image changed (an attached image or a generated result: add/remove/change something, other clothes, style, background …)",
-	"the user wants a bigger / sharper version of an image",
-	"the user wants a song or music",
-	"the user wants a song based on a given song",
-}
-
-func workflowTask(classes map[string]bool, wf *workflow.Workflow) string {
-	images, audio := 0, 0
-	for _, in := range wf.Inputs {
-		switch in.Kind {
-		case "image":
-			images++
-		case "audio":
-			audio++
-		}
-	}
-	upscale := hasClass(classes, "SeedVR2") || hasClass(classes, "UpscaleModel")
-	music := hasClass(classes, "AceStep") || hasClass(classes, "YuE")
-	switch {
-	case music && audio > 0:
-		return taskOrder[4]
-	case music:
-		return taskOrder[3]
-	case images > 0 && hasClass(classes, "QwenImage"):
-		return taskOrder[1]
-	case images > 0 && upscale:
-		return taskOrder[2]
-	case images == 0 && audio == 0 && !music:
-		return taskOrder[0]
-	}
-	return ""
 }
 
 // workflowLabel says in a few words what a workflow does.

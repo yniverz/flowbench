@@ -510,3 +510,5 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); -webkit
 .chat-file.uploading .up-label { bottom: 5px; font-size: 9.5px; }
 .slot.uploading { cursor: default; }
 @media (prefers-reduced-motion: reduce) { .uploading .up-bar > i { transition: none; } }
+.run-skipped { font-size: 12.5px; padding: 2px 0 4px; }
+.revising { font-size: 12px; font-style: italic; }

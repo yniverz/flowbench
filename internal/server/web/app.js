@@ -1276,7 +1276,10 @@ function updateLive() {
     if (lbl.textContent !== label) lbl.textContent = label;
     if (d.classList.contains("active") === !!m.content) d.classList.toggle("active", !m.content);
   }
-  const typing = $(".typing", box);
+  let rev = $(".revising", box);
+  if (m.revising && !rev) { rev = el("div", { class: "revising muted", title: m.revising }, "Revising – the values didn't fit the workflow …"); box.prepend(rev); }
+  let typing = $(".typing", box);
+  if (!typing && !m.thinking && !m.content) { typing = el("div", { class: "muted typing" }); rev ? rev.after(typing) : box.prepend(typing); }
   if (typing && (m.thinking || m.content)) typing.remove();
   else if (typing && typing.textContent !== waitLabel(m)) typing.textContent = waitLabel(m);
   if (m.content) {
@@ -1348,6 +1351,7 @@ function msgView(m, i) {
   if (m.content) box.append(el("div", { class: "md" }, md(m.content, live)));
   C.mdMsg = null;
   if (m.run_error) box.append(el("div", { class: "note warn" }, "Couldn't start the generation: " + m.run_error));
+  if (m.run_skipped && !(m.runs || []).length) box.append(el("div", { class: "muted run-skipped" }, m.run_skipped));
   if ((m.runs || []).length) box.append(el("div", { class: "chat-runs" }, m.runs.map(chatRunCard)));
   if (m.error) box.append(el("div", { class: "note " + (m.error === "stopped" ? "warn" : "err") }, m.error === "stopped" ? "Stopped." : m.error));
   if (!live) box.append(el("div", { class: "msg-foot" }, m.model ? el("span", { class: "msg-meta" }, m.model) : null, msgActions(m, i)));
@@ -1681,12 +1685,13 @@ async function readAnswer(res, ctl) {
         const ev = JSON.parse(line);
         const L = C.live;
         if (ev.type === "snapshot") {
-          L.thinking = ev.thinking || ""; L.content = ev.content || ""; L.model = ev.model || L.model;
+          L.thinking = ev.thinking || ""; L.content = ev.content || ""; L.model = ev.model || L.model; L.revising = ev.revising || "";
           if (ev.started) L.started = Date.parse(ev.started);
           L.firstAt = ev.first_at ? Date.parse(ev.first_at) : 0;
           L.contentAt = ev.content_at ? Date.parse(ev.content_at) : 0;
         } else if (ev.type === "thinking") { L.thinking += ev.text; if (!L.firstAt) L.firstAt = Date.now(); }
         else if (ev.type === "content") { L.content += ev.text; if (!L.firstAt) L.firstAt = Date.now(); if (!L.contentAt) L.contentAt = Date.now(); }
+        else if (ev.type === "reset") { L.thinking = ""; L.content = ""; L.firstAt = 0; L.contentAt = 0; L.revising = ev.text || "checking"; $$(".msg.live .md, .msg.live .thinking").forEach((n) => n.remove()); }
         else if (ev.type === "done") finished = true;
         else if (ev.type === "error") { finished = true; if (ev.error !== "stopped") toast(ev.error, true); }
         redraw();

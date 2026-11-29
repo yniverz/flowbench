@@ -13,15 +13,16 @@ import (
 
 // ChatMessage is one message of a prompt chat. Files are library item ids (images or audio) the user attached.
 type ChatMessage struct {
-	Role     string    `json:"role"` // user | assistant
-	Content  string    `json:"content"`
-	Thinking string    `json:"thinking,omitempty"`
-	Files    []string  `json:"files,omitempty"`
-	Model    string    `json:"model,omitempty"`
-	Error    string    `json:"error,omitempty"` // the answer failed or was stopped
-	Runs     []string  `json:"runs,omitempty"`  // runs started from this answer's values (Assist generates itself)
-	RunError string    `json:"run_error,omitempty"`
-	At       time.Time `json:"at"`
+	Role       string    `json:"role"` // user | assistant
+	Content    string    `json:"content"`
+	Thinking   string    `json:"thinking,omitempty"`
+	Files      []string  `json:"files,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	Error      string    `json:"error,omitempty"` // the answer failed or was stopped
+	Runs       []string  `json:"runs,omitempty"`  // runs started from this answer's values (Assist generates itself)
+	RunError   string    `json:"run_error,omitempty"`
+	RunSkipped string    `json:"run_skipped,omitempty"` // auto-generate held back (e.g. the answer still asks questions)
+	At         time.Time `json:"at"`
 }
 
 // Chat is a conversation with the prompt assistant about one target workflow.
