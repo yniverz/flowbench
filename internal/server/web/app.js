@@ -407,16 +407,49 @@ function tick() {
   });
 }
 
+// ---------- audio results ----------
+const audioOutputs = (r) => (r.outputs || []).filter((o) => o.kind === "audio");
+const fileExt = (o) => (o.file.split(".").pop() || "").toUpperCase();
+const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+
+// waveBars draws a decorative waveform that is always the same for the same key (no audio decoding needed).
+function waveBars(key, n = 32) {
+  let h = 2166136261;
+  for (const c of key) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+  const box = el("div", { class: "wave", "aria-hidden": "true" });
+  for (let i = 0; i < n; i++) {
+    h = (Math.imul(h, 1103515245) + 12345) >>> 0;
+    const env = Math.sin((Math.PI * (i + 0.5)) / n); // louder in the middle
+    const bar = el("i");
+    bar.style.height = Math.round(18 + 82 * env * (0.35 + ((h >>> 16) % 1000) / 1540)) + "%";
+    box.append(bar);
+  }
+  return box;
+}
+
+function audioPlayer(r, o, onDuration) {
+  const a = el("audio", { controls: true, preload: "metadata", src: `/files/runs/${r.id}/${o.file}` });
+  if (onDuration) a.addEventListener("loadedmetadata", () => { if (isFinite(a.duration)) onDuration(a.duration); });
+  return a;
+}
+
 function cardFor(r) {
   const outs = imgOutputs(r);
+  const auds = audioOutputs(r);
   const img = el("div", { class: "img", onclick: () => openRun(r.id) });
+  let audioRow = null;
   if (outs.length) {
     img.append(el("img", { src: `/files/runs/${r.id}/${outs[0].thumb || outs[0].file}`, alt: "", loading: "lazy" }));
     if (outs.length > 1) img.append(el("span", { class: "more" }, "+" + (outs.length - 1)));
+  } else if (auds.length) {
+    const len = el("span", { class: "more" }, fileExt(auds[0]));
+    img.classList.add("is-audio");
+    img.append(waveBars(r.id), len);
+    audioRow = el("div", { class: "audio-row" }, audioPlayer(r, auds[0], (d) => { len.textContent = `${fileExt(auds[0])} · ${fmtClock(d)}`; }));
   } else if (r.status === "running" || r.status === "queued") {
     img.append(el("div", { class: "state live", dataset: { live: r.id } }));
   } else {
-    const label = { error: "error", interrupted: "stopped", done: "no image" }[r.status] || r.status;
+    const label = { error: "error", interrupted: "stopped", done: "no result" }[r.status] || r.status;
     img.append(el("div", { class: "state" + (r.status === "error" ? " err" : "") }, label, r.error ? el("div", { class: "muted" }, r.error.slice(0, 140)) : ""));
   }
   if (r.status === "running" || r.status === "queued") {
@@ -426,7 +459,7 @@ function cardFor(r) {
     onchange: (e) => { e.target.checked ? S.sel.add(r.id) : S.sel.delete(r.id); renderGallery(); } });
   const star = el("button", { class: "star" + (r.starred ? " on" : ""), title: "Star", onclick: () => setStar(r, !r.starred) }, r.starred ? "★" : "☆");
   const card = el("div", { class: "card" + (S.sel.has(r.id) ? " sel" : ""), dataset: { id: r.id } },
-    chk, img,
+    chk, img, audioRow,
     el("div", { class: "meta" }, el("span", { class: "wf", title: r.workflow }, r.workflow),
       el("span", { class: "t", title: new Date(r.created).toLocaleString() }, dur(r) || ago(r.created)), star));
   card.dataset.sig = cardSig(r);
@@ -503,10 +536,13 @@ function openRun(id) {
     big.replaceChildren(!o ? el("div", { class: "muted" }, r.error || r.status)
       : o.kind === "image" ? el("img", { src: `/files/runs/${r.id}/${o.file}`, alt: "" })
       : o.kind === "video" ? el("video", { src: `/files/runs/${r.id}/${o.file}`, controls: true, loop: true, autoplay: true, muted: true })
+      : o.kind === "audio" ? el("div", { class: "audio-big" }, waveBars(r.id + ":" + i, 72), audioPlayer(r, o),
+        el("div", { class: "muted" }, fileExt(o) + (o.bytes ? " · " + fmtBytes(o.bytes) : "")))
       : el("a", { href: `/files/runs/${r.id}/${o.file}?download` }, o.file));
     $$("button", thumbs).forEach((b, j) => b.classList.toggle("active", j === i));
   };
-  if (outs.length > 1) thumbs.append(...outs.map((o, i) => el("button", { onclick: () => show(i) }, o.thumb ? el("img", { src: `/files/runs/${r.id}/${o.thumb}`, alt: "" }) : String(i + 1))));
+  if (outs.length > 1) thumbs.append(...outs.map((o, i) => el("button", { onclick: () => show(i) },
+    o.thumb ? el("img", { src: `/files/runs/${r.id}/${o.thumb}`, alt: "" }) : o.kind === "audio" ? "♪ " + (i + 1) : String(i + 1))));
   show(0);
   const note = el("textarea", { rows: 2, placeholder: "note…" });
   note.value = r.note || "";
@@ -631,9 +667,12 @@ function openCompare(runs) {
   cols.style.gridTemplateColumns = `repeat(${runs.length}, minmax(0, 1fr))`;
   runs.forEach((r, i) => {
     const o = imgOutputs(r)[0];
+    const a = audioOutputs(r)[0];
     const other = runs[i === 0 ? 1 : 0];
     cols.append(el("div", { class: "col" },
-      o ? el("img", { src: `/files/runs/${r.id}/${o.file}`, alt: "", onclick: () => openRun(r.id) }) : el("div", { class: "muted" }, r.error || r.status),
+      o ? el("img", { src: `/files/runs/${r.id}/${o.file}`, alt: "", onclick: () => openRun(r.id) })
+        : a ? el("div", { class: "audio-big" }, waveBars(r.id, 40), audioPlayer(r, a))
+        : el("div", { class: "muted" }, r.error || r.status),
       el("h4", {}, r.workflow, el("span", { class: "muted" }, " · " + (dur(r) || r.status))),
       valuesTable(r, other)));
   });

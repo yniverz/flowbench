@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -26,7 +27,8 @@ type Output struct {
 	File   string `json:"file"`
 	Thumb  string `json:"thumb,omitempty"`
 	Node   string `json:"node"`
-	Kind   string `json:"kind"` // image, video, other
+	Kind   string `json:"kind"` // image, video, audio, other
+	Bytes  int64  `json:"bytes,omitempty"`
 	Width  int    `json:"width,omitempty"`
 	Height int    `json:"height,omitempty"`
 }
@@ -235,11 +237,11 @@ func (r *Runs) SavePrompt(id string, graph any) error {
 
 // WriteOutput stores an output file (and a thumbnail for images) and returns its entry.
 func (r *Runs) WriteOutput(id string, n int, node, filename string, data []byte) (Output, error) {
-	ext := filepath.Ext(filename)
+	ext := strings.ToLower(filepath.Ext(filename))
 	if ext == "" || len(ext) > 6 {
 		ext = ".bin"
 	}
-	o := Output{File: "out-" + itoa(n) + ext, Node: node, Kind: "other"}
+	o := Output{File: "out-" + itoa(n) + ext, Node: node, Kind: "other", Bytes: int64(len(data))}
 	if err := writeFileAtomic(filepath.Join(r.Dir(id), o.File), data); err != nil {
 		return o, err
 	}
@@ -255,6 +257,8 @@ func (r *Runs) WriteOutput(id string, n int, node, filename string, data []byte)
 		}
 	case ".mp4", ".webm", ".mov":
 		o.Kind = "video"
+	case ".mp3", ".flac", ".opus", ".ogg", ".wav", ".m4a", ".aac":
+		o.Kind = "audio"
 	}
 	return o, nil
 }

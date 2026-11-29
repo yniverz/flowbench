@@ -202,12 +202,13 @@ main { flex: 1; min-height: 0; }
 /* the cards always wrap into the available width, so the gallery only ever scrolls vertically
    (with "always show scroll bars" on macOS an empty grid could show a stray horizontal bar) */
 .gallery { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 14px; align-content: start; padding: 2px 2px 16px; }
+  gap: 14px; align-content: start; padding: 2px 2px 16px;
+  grid-auto-rows: max-content; /* else the rows are squeezed into the visible height instead of scrolling */ }
 .card { border-radius: 14px; overflow: hidden; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; position: relative;
   transition: border-color .15s, transform .15s; }
 .card:hover { border-color: var(--line-hi); }
 .card.sel { border-color: var(--text); box-shadow: 0 0 0 1px var(--text), var(--shadow-sm); }
-.card .img { aspect-ratio: 1; background: var(--fill); display: flex; align-items: center; justify-content: center;
+.card .img { aspect-ratio: 1; flex: none; background: var(--fill); display: flex; align-items: center; justify-content: center;
   cursor: pointer; position: relative; overflow: hidden; }
 .card .img img { width: 100%; height: 100%; object-fit: contain; }
 .card .img .more { position: absolute; right: 8px; bottom: 8px; background: rgba(8,9,10,.7); color: #ededef; font: 11px var(--mono);
@@ -220,6 +221,17 @@ main { flex: 1; min-height: 0; }
 .detail .live { margin-top: 6px; }
 .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--line); }
 .bar > i { display: block; height: 100%; background: var(--text); box-shadow: 0 0 10px var(--focus); transition: width .9s linear; }
+/* audio results: decorative waveform + native player */
+.wave { display: flex; align-items: center; justify-content: center; gap: 3px; width: 78%; height: 46%; }
+.wave i { display: block; flex: 1; max-width: 6px; min-height: 4px; border-radius: 3px; background: var(--muted); opacity: .55; }
+.card .img.is-audio { background: radial-gradient(ellipse at center, var(--fill-hi), var(--fill) 70%); }
+.card:hover .wave i { opacity: .8; }
+.audio-row { padding: 8px 10px 0; border-top: 1px solid var(--line); }
+.audio-row audio, .audio-big audio { width: 100%; height: 34px; display: block; }
+.audio-big { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 36px 24px; }
+.audio-big .wave { width: 100%; height: 120px; }
+.compare .audio-big { padding: 18px 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--fill); }
+.compare .audio-big .wave { height: 64px; }
 .card .meta { padding: 9px 11px; display: flex; gap: 8px; align-items: center; font-size: 12.5px; border-top: 1px solid var(--line); }
 .card .meta .wf { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .card .meta .t { color: var(--faint); white-space: nowrap; font: 11px var(--mono); }
