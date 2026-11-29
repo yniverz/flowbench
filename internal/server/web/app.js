@@ -1368,12 +1368,11 @@ function msgActions(m, i) {
   const acts = [];
   if (m.content) acts.push(b("Copy", "Copy this message", () => navigator.clipboard.writeText(m.content).then(() => toast("Copied"), () => toast("Copy failed", true))));
   if (m.role === "user") {
-    acts.push(b("Edit", isLast ? "Change this message" : "Change this message – continues in a new chat (fork), this one stays as it is", () => { C.editing = i; renderChatLog(); }));
+    acts.push(b("Edit", isLast ? "Change this message" : "Change this message – everything after it is replaced (use Fork to keep it)", () => { C.editing = i; renderChatLog(); }));
     if (isLast) acts.push(b("Get answer", "Ask the model to answer this message", () => sendChat({ retry: true }), "strong"));
   } else {
-    acts.push(b("Retry", isLast ? "Write this answer again" : "Write this answer again in a new chat (fork)", () => retryAnswer(i)));
+    acts.push(b("Retry", isLast ? "Write this answer again" : "Write this answer again – everything after it is replaced (use Fork to keep it)", () => retryAnswer(i)));
   }
-  if (!isLast) acts.push(b("Rewind to here", "Delete everything after this message", () => rewindTo(i + 1)));
   if (!isLast) acts.push(b("Fork", "Continue from here in a new chat; this one stays as it is", () => forkAt(i + 1)));
   return el("div", { class: "msg-actions" }, acts);
 }
@@ -1381,7 +1380,7 @@ function msgActions(m, i) {
 function editView(m, i) {
   const ta = el("textarea", { rows: 3 });
   ta.value = m.content || "";
-  const send = () => editAndFork(i, ta.value.trim(), m.files || []);
+  const send = () => editMessage(i, ta.value.trim(), m.files || []);
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
     if (e.key === "Escape") { C.editing = null; renderChatLog(); }
@@ -1391,7 +1390,8 @@ function editView(m, i) {
     (m.files || []).length ? el("div", { class: "msg-files" }, m.files.map((id) => { const im = libItem(id); return im ? el("div", { class: "chat-file", title: im.name }, libVisual(im)) : null; }).filter(Boolean)) : null,
     ta,
     el("div", { class: "msg-actions show" },
-      el("span", { class: "muted" }, i === C.cur.messages.length - 1 ? "Replaces this message" : "Sends in a new chat – this one stays as it is"),
+      el("span", { class: "muted" }, i === C.cur.messages.length - 1 ? "Replaces this message"
+        : `Replaces this message and the ${C.cur.messages.length - 1 - i} after it – use Fork first to keep them`),
       el("button", { type: "button", class: "small ghost", onclick: () => { C.editing = null; renderChatLog(); } }, "Cancel"),
       el("button", { type: "button", class: "small primary", onclick: send }, "Send")));
 }
@@ -1406,29 +1406,18 @@ async function forkAt(keep, quiet) {
   } catch (e) { toast(e.message, true); return null; }
 }
 
-async function rewindTo(keep) {
-  const drop = C.cur.messages.length - keep;
-  if (!confirm(`Delete the ${drop} message${drop === 1 ? "" : "s"} after this one? (Use Fork instead to keep them.)`)) return;
-  try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep }); } catch (e) { toast(e.message, true); return; }
-  renderChatLog(); loadChatList();
-}
-
-// retryAnswer writes answer i again: in place for the last answer, else in a fork so nothing is lost
+// retryAnswer writes answer i again in this chat; what came after it is replaced
 async function retryAnswer(i) {
-  if (i === C.cur.messages.length - 1) {
-    try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep: i }); } catch (e) { toast(e.message, true); return; }
-  } else if (!(await forkAt(i, true))) return;
+  try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep: i }); } catch (e) { toast(e.message, true); return; }
   renderChatLog();
   sendChat({ retry: true });
 }
 
-// editAndFork: a message with nothing after it is replaced in place; otherwise the edit continues in a fork
-async function editAndFork(i, content, files) {
+// editMessage replaces message i in this chat (and drops what came after it), then asks again; Fork is separate
+async function editMessage(i, content, files) {
   if (!content && !files.length) return;
   C.editing = null;
-  if (i === C.cur.messages.length - 1) {
-    try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep: i }); } catch (e) { toast(e.message, true); renderChatLog(); return; }
-  } else if (!(await forkAt(i, true))) return;
+  try { C.cur = await api("POST", `/api/chats/${C.cur.id}/rewind`, { keep: i }); } catch (e) { toast(e.message, true); renderChatLog(); return; }
   sendChat({ content, files });
 }
 
