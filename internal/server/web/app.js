@@ -98,6 +98,7 @@ function showView(v) {
   if (v === "workflows") renderWorkflowList();
   if (v === "users") loadUsers();
   if (v === "chat" && S.me.chat && C.models.length) refreshChatStatus();
+  if (v === "chat" && C.fitInput) requestAnimationFrame(C.fitInput);
 }
 
 // ---------- signed-in user & roles ----------
@@ -1196,6 +1197,7 @@ async function newChat(workflow, draft, files) {
   chatHint();
   C.files = files || [];
   $("#chat-input").value = draft || "";
+  if (C.fitInput) requestAnimationFrame(C.fitInput);
   renderChatFiles();
   renderChatList();
   renderChatLog();
@@ -1805,10 +1807,16 @@ $("#chat-send").addEventListener("click", () => {
 // the input grows with its text (up to a limit), like a chat app
 {
   const ta = $("#chat-input");
-  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 240) + "px"; };
+  // measured only while visible (a hidden tab measures 0); a scrollbar only once the text is taller than the limit
+  const fit = () => {
+    if (!ta.offsetParent) return;
+    ta.style.height = "auto";
+    const h = ta.scrollHeight;
+    ta.style.height = Math.min(h, 240) + "px";
+    ta.style.overflowY = h > 241 ? "auto" : "hidden";
+  };
   ta.addEventListener("input", fit);
   C.fitInput = fit;
-  requestAnimationFrame(fit);
 }
 // back from another app/tab: pick up an answer that was written meanwhile
 document.addEventListener("visibilitychange", async () => {
