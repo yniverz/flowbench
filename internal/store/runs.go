@@ -50,6 +50,7 @@ type Run struct {
 	Note     string            `json:"note,omitempty"`
 	Starred  bool              `json:"starred,omitempty"`
 	Timings  map[string]int64  `json:"timings,omitempty"` // node id -> ms it ran (for time estimates)
+	Chat     string            `json:"chat,omitempty"`    // prompt chat that started it (Assist)
 
 	// live progress, not stored
 	Progress *Progress `json:"progress,omitempty"`

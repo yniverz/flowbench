@@ -56,6 +56,7 @@ type submitRequest struct {
 	Random   []string          `json:"random"`
 	Images   map[string]string `json:"images"` // input name -> library id
 	Count    int               `json:"count"`
+	Chat     string            `json:"-"` // set by the prompt chat, never by clients
 }
 
 func (r *runner) submit(ctx context.Context, u *store.UserData, wf *workflow.Workflow, req submitRequest, info map[string]*comfy.NodeInfo) ([]store.Run, error) {
@@ -112,7 +113,7 @@ func (r *runner) submit(ctx context.Context, u *store.UserData, wf *workflow.Wor
 		}
 		run := &store.Run{
 			ID: store.NewID(), PromptID: promptID, Batch: batch, Workflow: wf.Name, Values: used, Images: libIDs,
-			Status: store.StatusQueued, Created: time.Now().UTC(), Outputs: []store.Output{},
+			Status: store.StatusQueued, Created: time.Now().UTC(), Outputs: []store.Output{}, Chat: req.Chat,
 		}
 		r.tracks[promptID] = newTracker(wf.Name, g, info)
 		r.owner[promptID] = u.ID

@@ -19,6 +19,8 @@ type ChatMessage struct {
 	Files    []string  `json:"files,omitempty"`
 	Model    string    `json:"model,omitempty"`
 	Error    string    `json:"error,omitempty"` // the answer failed or was stopped
+	Runs     []string  `json:"runs,omitempty"`  // runs started from this answer's values (Assist generates itself)
+	RunError string    `json:"run_error,omitempty"`
 	At       time.Time `json:"at"`
 }
 
@@ -181,6 +183,18 @@ func (c *Chats) List() []ChatSummary {
 
 // Count returns the number of chats (for the admins' activity overview – no content).
 func (c *Chats) Count() int { return len(c.List()) }
+
+// ScaledOutput returns a run's output image as a JPEG no larger than maxSide (to show it to a vision model).
+func (r *Runs) ScaledOutput(id, file string, maxSide int) ([]byte, error) {
+	if !ValidRunID(id) || file == "" || strings.ContainsAny(file, "/\\") || strings.HasPrefix(file, ".") {
+		return nil, ErrNotFound
+	}
+	data, err := os.ReadFile(filepath.Join(r.Dir(id), file))
+	if err != nil {
+		return nil, err
+	}
+	return makeThumb(data, maxSide)
+}
 
 // Scaled returns a library image as a JPEG no larger than maxSide (for sending to a vision model).
 func (l *Library) Scaled(im *Image, maxSide int) ([]byte, error) {

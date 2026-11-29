@@ -109,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/chats/{id}/messages", s.chatSend)
 	mux.HandleFunc("GET /api/chats/{id}/live", s.chatLive)
 	mux.HandleFunc("POST /api/chats/{id}/stop", s.chatStop)
+	mux.HandleFunc("POST /api/chats/{id}/messages/{n}/run", s.chatRunMessage)
 	mux.HandleFunc("POST /api/chats/{id}/fork", s.forkChat)
 	mux.HandleFunc("POST /api/chats/{id}/rewind", s.rewindChat)
 

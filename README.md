@@ -17,9 +17,10 @@ exact settings used, and side-by-side comparison. Made for trying out many workf
 * ⚖️ **Compare** – up to four runs side by side, differing settings highlighted
 * 💬 **Prompt assistant** (optional, with a local [Ollama](https://ollama.com)) – the *Assist* tab: describe a rough idea,
   attach reference images, and a language model asks about anything unclear, then writes detailed values for the chosen
-  workflow (prompt, lyrics, size …). One click fills the Generate form; *Refine prompt* on a result continues the same
-  conversation with the generated image attached. It only writes creative fields and leaves sampler settings alone.
-  Not a general chatbot – every conversation is about one workflow.
+  workflow (prompt, lyrics, size …) and **generates right away** – the result appears in the conversation and is shown
+  to the model with your next message, so "darker, and closer" just works. Switch off *auto-generate* to only get the
+  values (then *Generate* or *Use in Generate* by hand). It only writes creative fields and leaves sampler settings alone;
+  answers keep being written when you leave the page. Not a general chatbot – every conversation is about one workflow.
 * ⚡ **Live progress** via ComfyUI's websocket, batches of up to 50 runs, cancel / stop
 * 🌑 Quiet dark UI on an animated dot grid (follows the system light/dark setting; respects reduced motion)
 * 🐳 Single static binary, distroless image, runs as non-root; no database (JSON files on a volume)

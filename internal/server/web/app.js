@@ -1032,6 +1032,7 @@ $("#chat-status").addEventListener("click", async () => { await refreshChatStatu
 async function initChat() {
   $('.tabs button[data-view="chat"]').hidden = false;
   $("#chat-think").checked = store.get("chatThink", true);
+  $("#chat-gen").checked = store.get("chatGen", true);
   await Promise.all([loadChatModels(), loadChatList()]);
   fillChatWf();
   refreshChatStatus();
@@ -1164,7 +1165,7 @@ function renderChatLog(scroll) {
       C.modelErr ? el("div", { class: "note err" }, "The language model server is unreachable: " + C.modelErr) : null));
     return;
   }
-  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  if (scroll) C.follow = true;
   const top = log.scrollTop;
   const nodes = msgs.map((m, i) => msgView(m, i));
   if (C.live) nodes.push(msgView(C.live, -1));
@@ -1173,8 +1174,10 @@ function renderChatLog(scroll) {
     nodes.unshift(el("div", { class: "fork-note" }, C.cur.fork_at ? `Forked after message ${C.cur.fork_at} of ` : "Forked from the start of ",
       src ? el("button", { type: "button", class: "linkbtn", onclick: () => openChat(src.id) }, src.title || "New idea") : el("span", {}, "a deleted chat")));
   }
+  C.quiet = true; // our own scrolling below must not count as the user's
   log.replaceChildren(...nodes);
-  log.scrollTop = scroll || nearBottom ? log.scrollHeight : top;
+  log.scrollTop = C.follow ? log.scrollHeight : top;
+  requestAnimationFrame(() => { C.quiet = false; });
 }
 
 // updateLive refreshes only the answer being written – the rest of the conversation, the scroll position and an
@@ -1183,13 +1186,12 @@ function updateLive() {
   const log = $("#chat-log");
   const box = $(".msg.live", log);
   if (!box || !C.live) { renderChatLog(); return; }
-  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const m = C.live;
   let d = $(".thinking", box);
   if (m.thinking) {
     if (!d) { d = thinkingBox(m, "live", true); box.prepend(d); }
     const t = $(".think-text", d);
-    const follow = t.scrollHeight - t.scrollTop - t.clientHeight < 30;
+    const follow = t.scrollHeight - t.scrollTop - t.clientHeight < 4;
     // append only the new part: the existing text (and a selection in it) stays untouched
     const node = t.firstChild;
     if (node && node.nodeType === 3 && m.thinking.startsWith(node.data)) {
@@ -1209,7 +1211,22 @@ function updateLive() {
     if (!mdBox) { mdBox = el("div", { class: "md" }); box.append(mdBox); }
     mdBox.replaceChildren(...md(m.content, true));
   }
-  if (nearBottom) log.scrollTop = log.scrollHeight;
+  if (C.follow) { C.quiet = true; log.scrollTop = log.scrollHeight; requestAnimationFrame(() => { C.quiet = false; }); }
+}
+
+// Following new text: any scroll up (wheel, finger, scrollbar) stops it at once; it resumes only at the very bottom.
+{
+  const log = $("#chat-log");
+  let lastTop = 0;
+  C.follow = true;
+  log.addEventListener("scroll", () => {
+    const fromBottom = log.scrollHeight - log.scrollTop - log.clientHeight;
+    if (fromBottom <= 4) C.follow = true;
+    else if (!C.quiet && log.scrollTop < lastTop) C.follow = false;
+    lastTop = log.scrollTop;
+  }, { passive: true });
+  log.addEventListener("wheel", (e) => { if (e.deltaY < 0) C.follow = false; }, { passive: true });
+  log.addEventListener("touchmove", () => { if (log.scrollHeight - log.scrollTop - log.clientHeight > 4) C.follow = false; }, { passive: true });
 }
 
 const secsSince = (t) => Math.max(0, Math.round((Date.now() - t) / 1000));
@@ -1254,7 +1271,11 @@ function msgView(m, i) {
   } else if (live && !m.content) {
     box.append(el("div", { class: "muted typing" }, waitLabel(m)));
   }
+  C.mdMsg = live ? null : { m, i };
   if (m.content) box.append(el("div", { class: "md" }, md(m.content, live)));
+  C.mdMsg = null;
+  if (m.run_error) box.append(el("div", { class: "note warn" }, "Couldn't start the generation: " + m.run_error));
+  if ((m.runs || []).length) box.append(el("div", { class: "chat-runs" }, m.runs.map(chatRunCard)));
   if (m.error) box.append(el("div", { class: "note " + (m.error === "stopped" ? "warn" : "err") }, m.error === "stopped" ? "Stopped." : m.error));
   if (!live) box.append(el("div", { class: "msg-foot" }, m.model ? el("span", { class: "msg-meta" }, m.model) : null, msgActions(m, i)));
   return box;
@@ -1400,12 +1421,75 @@ function valuesCard(values) {
     return el("tr", { class: known ? "" : "unknown", title: known ? "" : "not a field of this workflow – ignored" },
       el("td", {}, k), el("td", { class: long ? "long" : "" }, typeof v === "string" ? v : JSON.stringify(v)));
   });
+  const at = C.mdMsg; // the answer this card belongs to (null while it is being written)
+  const ran = at && (at.m.runs || []).length;
   return el("div", { class: "values" },
     el("div", { class: "values-head" }, el("strong", {}, wf ? `Values for ${wf.name}` : "Values"),
       el("span", { class: "spacer" }),
+      at ? el("button", { class: "small" + (ran ? " ghost" : " primary"), disabled: !wf, title: ran ? "Generate once more with these values (new seed)" : "Generate with these values – the result appears here",
+        onclick: (e) => generateFrom(at.i, e.currentTarget) }, ran ? "Generate again" : "Generate") : null,
       el("button", { class: "small ghost", onclick: () => { navigator.clipboard.writeText(JSON.stringify(values, null, 2)).then(() => toast("Copied"), () => toast("Copy failed", true)); } }, "Copy"),
-      el("button", { class: "small primary", disabled: !wf, title: wf ? "Fill the Generate form with these values" : "Pick a workflow above first", onclick: () => useValues(values) }, "Use in Generate")),
+      el("button", { class: "small ghost", disabled: !wf, title: wf ? "Fill the Generate form with these values (to edit them there)" : "Pick a workflow above first", onclick: () => useValues(values) }, "Use in Generate")),
     el("table", { class: "kv" }, rows));
+}
+
+// generateFrom runs the values of answer i (again); the result appears under that answer
+async function generateFrom(i, btn) {
+  if (!C.cur || C.live) return;
+  if (btn) btn.disabled = true;
+  const chatId = C.cur.id;
+  try {
+    const res = await api("POST", `/api/chats/${chatId}/messages/${i}/run`);
+    res.runs.forEach(upsertRun);
+    if (C.cur && C.cur.id === chatId) { C.cur.messages[i] = res.message; renderChatLog(); }
+    renderGallery();
+  } catch (e) { toast(e.message, true); if (btn) btn.disabled = false; }
+}
+
+// chatRunCard shows a run started from the chat: progress while it runs, then the image/song (click = details)
+function chatRunCard(id) {
+  const r = S.runs.get(id);
+  const box = el("div", { class: "chat-run", dataset: { chatrun: id } });
+  if (!r) {
+    box.append(el("div", { class: "chat-run-state muted" }, "Loading the result…"));
+    if (!C.fetchingRun) C.fetchingRun = new Set();
+    if (!C.fetchingRun.has(id)) {
+      C.fetchingRun.add(id);
+      api("GET", `/api/runs/${id}`).then((run) => { upsertRun(run); updateChatRun(run); })
+        .catch(() => { box.replaceChildren(el("div", { class: "chat-run-state muted" }, "This result was deleted.")); })
+        .finally(() => C.fetchingRun.delete(id));
+    }
+    return box;
+  }
+  box.dataset.sig = cardSig(r);
+  const img = imgOutputs(r)[0], aud = audioOutputs(r)[0];
+  if (img) {
+    const pic = el("img", { src: `/files/runs/${r.id}/${img.thumb || img.file}`, alt: "", loading: "lazy" });
+    pic.addEventListener("load", () => { if (C.follow) $("#chat-log").scrollTop = $("#chat-log").scrollHeight; });
+    box.append(el("button", { type: "button", class: "chat-run-img", title: "Open (full size, settings, use as input …)", onclick: () => openRun(r.id) }, pic));
+  } else if (aud) {
+    box.append(el("div", { class: "chat-run-audio" }, waveBars(r.id, 40), audioPlayer(r, aud)));
+  } else if (r.status === "running" || r.status === "queued") {
+    box.append(el("div", { class: "chat-run-state" }, el("div", { class: "live", dataset: { live: r.id } }),
+      el("div", { class: "bar" }, el("i", { dataset: { live: r.id } }))));
+  } else {
+    box.append(el("div", { class: "chat-run-state" + (r.status === "error" ? " err" : " muted") },
+      r.status === "interrupted" ? "Stopped." : r.error || "No result."));
+  }
+  if (img || aud) {
+    box.append(el("div", { class: "chat-run-meta" },
+      el("span", {}, [img ? `${img.width}×${img.height}` : fileExt(aud), dur(r)].filter(Boolean).join(" · ")),
+      el("span", { class: "spacer" }),
+      el("button", { type: "button", class: "small ghost", onclick: () => openRun(r.id) }, "Details")));
+  }
+  return box;
+}
+
+function updateChatRun(r) {
+  for (const box of $$(`.chat-run[data-chatrun="${r.id}"]`)) {
+    if (box.dataset.sig !== cardSig(r)) box.replaceWith(chatRunCard(r.id));
+  }
+  tick();
 }
 
 // useValues fills the target workflow's form with the values and the chat's attached files.
@@ -1572,7 +1656,7 @@ async function sendChat(opts) {
     const res = await fetch(`/api/chats/${chatId}/messages`, {
       method: "POST", signal: ctl.signal,
       headers: { "X-Flowbench": "1", "Content-Type": "application/json" },
-      body: JSON.stringify({ content, files, model: m.name, workflow, think: $("#chat-think").checked }),
+      body: JSON.stringify({ content, files, model: m.name, workflow, think: $("#chat-think").checked, generate: $("#chat-gen").checked }),
     });
     if (!res.ok) { let d = null; try { d = await res.json(); } catch { /* */ } throw new Error((d && d.error) || res.statusText); }
     loadChatList();
@@ -1641,6 +1725,7 @@ $("#chat-wf").addEventListener("change", () => {
   else renderChatLog();
 });
 $("#chat-think").addEventListener("change", () => store.set("chatThink", $("#chat-think").checked));
+$("#chat-gen").addEventListener("change", () => store.set("chatGen", $("#chat-gen").checked));
 
 // refineInChat talks about a result with the prompt assistant: in the chat that wrote its values if there is one,
 // else in a new chat. A generated image goes along (the models can see images, not hear songs), plus the values used.
@@ -1651,7 +1736,7 @@ async function refineInChat(r, n) {
     try { im = await api("POST", `/api/runs/${r.id}/outputs/${n}/library`, { set: "chat" }); await loadLibrary(); } catch (e) { toast(e.message, true); }
   }
   const vals = Object.entries(r.values || {}).filter(([k]) => !/seed/i.test(k)).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
-  const chatId = store.get("runChat", {})[r.id];
+  const chatId = r.chat || store.get("runChat", {})[r.id];
   closeModal();
   showView("chat");
   if (chatId && C.list.some((c) => c.id === chatId)) {
@@ -1676,6 +1761,7 @@ function connectEvents() {
     const prev = S.runs.get(r.id);
     upsertRun(r);
     renderGallery();
+    updateChatRun(r);
     if (prev && prev.status !== r.status && (r.status === "done" || r.status === "error")) refreshStatus();
     if (S.modalRun === r.id && prev && (prev.status !== r.status || (prev.outputs || []).length !== (r.outputs || []).length)) openRun(r.id);
   });

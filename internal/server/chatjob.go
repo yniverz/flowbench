@@ -30,9 +30,10 @@ type jobEvent struct {
 }
 
 type chatJob struct {
-	model   string
-	started time.Time
-	cancel  context.CancelFunc
+	model    string
+	started  time.Time
+	cancel   context.CancelFunc
+	generate bool // run the values block when the answer is done
 
 	mu       sync.Mutex
 	thinking strings.Builder
@@ -153,6 +154,20 @@ func (s *Server) runChatJob(ctx context.Context, key string, j *chatJob, data *s
 		msg.Error = "took longer than " + chatJobLimit.String() + " – stopped"
 	case err != nil:
 		msg.Error = err.Error()
+	}
+	if msg.Error == "" && j.generate {
+		// the answer is complete: start the generation from its values (if it has a block)
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		withAnswer := *ch
+		withAnswer.Messages = append(append([]store.ChatMessage{}, ch.Messages...), msg)
+		runs, rerr := s.startChatRun(rctx, data, &withAnswer, msg.Content)
+		rcancel()
+		for _, run := range runs {
+			msg.Runs = append(msg.Runs, run.ID)
+		}
+		if rerr != nil {
+			msg.RunError = rerr.Error()
+		}
 	}
 	if msg.Content != "" || msg.Thinking != "" || msg.Error != "" {
 		// re-read the chat (title edits); a deleted chat stays deleted

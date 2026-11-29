@@ -202,6 +202,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		Model    string   `json:"model"`
 		Workflow string   `json:"workflow"`
 		Think    *bool    `json:"think"`
+		Generate *bool    `json:"generate"` // run the values block as soon as the answer is written (default on)
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -231,6 +232,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 
 	key := chatKey(data.ID, id)
 	j, jctx := newChatJob(model.Name)
+	j.generate = body.Generate == nil || *body.Generate
 	if _, busy := chatJobs.LoadOrStore(key, j); busy {
 		j.cancel()
 		writeErr(w, http.StatusConflict, errors.New("an answer is still being written"))
@@ -270,7 +272,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msgs := []ollama.Message{{Role: "system", Content: s.chatSystemPrompt(r.Context(), ch.Workflow)}}
+	msgs := []ollama.Message{{Role: "system", Content: s.chatSystemPrompt(r.Context(), ch.Workflow, j.generate)}}
 	msgs = append(msgs, chatHistory(ch.Messages, data, model.Has("vision"))...)
 	req := ollama.ChatRequest{Model: model.Name, Messages: msgs}
 	if model.Has("thinking") {
@@ -321,6 +323,48 @@ func chatHistory(msgs []store.ChatMessage, data *store.UserData, vision bool) []
 			}
 		}
 	}
+	// results of runs an answer started go with the next user message (as pictures for vision models)
+	type result struct {
+		note string
+		img  string
+	}
+	results := make([][]result, len(msgs))
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != "assistant" || i+1 >= len(msgs) {
+			continue
+		}
+		for _, id := range m.Runs {
+			run, ok := data.Runs.Get(id)
+			switch {
+			case !ok:
+				results[i+1] = append(results[i+1], result{note: "[a result generated from your values was deleted by the user]"})
+			case run.Status == store.StatusError || run.Status == store.StatusInterrupted:
+				results[i+1] = append(results[i+1], result{note: "[the generation from your values failed: " + clip(run.Error, 200) + "]"})
+			case run.Active():
+				results[i+1] = append(results[i+1], result{note: "[the generation from your values was still running when the user wrote this]"})
+			default:
+				for _, o := range run.Outputs {
+					if o.Kind == "audio" {
+						results[i+1] = append(results[i+1], result{note: "[a song was generated from your values – you cannot hear it; ask how it sounds if the user doesn't say]"})
+						break
+					}
+					if o.Kind != "image" {
+						continue
+					}
+					r := result{note: fmt.Sprintf("[result generated from your values: %d×%d", o.Width, o.Height)}
+					if vision && budget > 0 {
+						if b, err := data.Runs.ScaledOutput(id, o.File, chatImageSide); err == nil {
+							r.img = base64.StdEncoding.EncodeToString(b)
+							budget--
+						}
+					}
+					results[i+1] = append(results[i+1], r)
+					break // the first image of a run is enough
+				}
+			}
+		}
+	}
 	nImage, nAudio := 0, 0
 	for i, m := range msgs {
 		if m.Role == "assistant" {
@@ -331,6 +375,18 @@ func chatHistory(msgs []store.ChatMessage, data *store.UserData, vision bool) []
 			continue
 		}
 		var notes []string
+		var resImgs []string
+		for _, r := range results[i] {
+			if r.img != "" {
+				nImage++
+				notes = append(notes, r.note+fmt.Sprintf(", attached as image %d]", nImage))
+				resImgs = append(resImgs, r.img)
+			} else if strings.HasSuffix(r.note, "]") {
+				notes = append(notes, r.note)
+			} else {
+				notes = append(notes, r.note+" – not shown to you]")
+			}
+		}
 		for _, f := range m.Files {
 			im, err := data.Library.Get(f)
 			if err != nil {
@@ -354,13 +410,13 @@ func chatHistory(msgs []store.ChatMessage, data *store.UserData, vision bool) []
 		if len(notes) > 0 {
 			text = strings.TrimSpace(strings.Join(notes, "\n") + "\n" + text)
 		}
-		out = append(out, ollama.Message{Role: "user", Content: text, Images: imgs[i]})
+		out = append(out, ollama.Message{Role: "user", Content: text, Images: append(resImgs, imgs[i]...)})
 	}
 	return out
 }
 
 // chatSystemPrompt explains the job and the target workflow's form to the model.
-func (s *Server) chatSystemPrompt(ctx context.Context, wfName string) string {
+func (s *Server) chatSystemPrompt(ctx context.Context, wfName string, generate bool) string {
 	var b strings.Builder
 	b.WriteString(`You are the prompt assistant of flowbench, a web app for running ComfyUI workflows (image and music generation).
 Your only job: turn the user's rough idea – plus any reference images or songs they attach – into the best possible values
@@ -383,16 +439,26 @@ How to work:
    e.g.
 ` + "```flowbench\n{\"prompt\": \"…\"}\n```" + `
    Use only the field names listed below, valid JSON, numbers as numbers. Fill the creative fields; leave out
-   everything that should keep its current value – technical settings in particular (never seeds or files). The block replaces nothing by itself – the user reviews it and sends
-   it to the form with one click.
+   everything that should keep its current value – technical settings in particular (never seeds or files).
+   %GENERATE%
 4. After the block, add one or two sentences on the main choices and offer two or three concrete variations. When the
    user asks for changes, write a complete new block.
-5. The user often comes back with a generated result attached and the values that were used (they may have edited
-   them). Compare the result with what they wanted, say briefly what you see that differs, ask if their change request
-   is unclear, then write a complete new block based on the values they used – keep what works, change what doesn't.
+5. Results come back to you: the image generated from your last values is attached to the user's next message (you
+   cannot hear songs – ask how it sounds). The user may also bring a result from elsewhere with the values used (they
+   may have edited them). Compare the result with what they wanted, say briefly what you see that differs, ask if their
+   change request is unclear, then write a complete new block – keep what works, change what doesn't.
 Answer in the user's language. Write prompts/style descriptions in English (the models understand English best);
 lyrics in the language the user wants. Be concise outside the final block.
 `)
+	gen := "The block only proposes values: the user reviews them and sends them to the form or starts the generation with one click."
+	if generate {
+		gen = `Writing the block STARTS THE GENERATION right away (with a new random seed) and the result appears in the chat –
+   so write it only when you are ready to generate, at most one block per answer. For several variations at once add
+   "_count": 2–4. Don't write a block while you are still asking questions.`
+	}
+	prompt := strings.Replace(b.String(), "%GENERATE%", gen, 1)
+	b.Reset()
+	b.WriteString(prompt)
 	if wfName == "" {
 		b.WriteString("\nNo target workflow is selected. Help with the idea and write a general detailed English prompt in the block as {\"prompt\": \"…\"}; suggest that the user picks the workflow they want to use.\n")
 		return b.String()
