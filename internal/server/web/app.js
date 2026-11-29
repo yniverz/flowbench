@@ -97,6 +97,7 @@ function showView(v) {
   if (v === "library") renderLibrary();
   if (v === "workflows") renderWorkflowList();
   if (v === "users") loadUsers();
+  if (v === "chat" && S.me.chat && C.models.length) refreshChatStatus();
 }
 
 // ---------- signed-in user & roles ----------
@@ -962,16 +963,78 @@ async function editFields(name) {
 // ---------- prompt chat ----------
 // A conversation with a local language model (Ollama) that asks what the user wants and then writes the form values
 // for the target workflow in a ```flowbench block; "Use in Generate" puts them into the form.
-const C = { models: [], list: [], cur: null, files: [], busy: false, abort: null, live: null };
+const C = { models: [], list: [], cur: null, files: [], busy: false, abort: null, live: null, openThink: new Set() };
 
 const chatModel = () => C.models.find((m) => m.name === $("#chat-model").value);
 const modelHas = (m, cap) => !!m && (m.capabilities || []).includes(cap);
+
+// ---- Ollama status: loaded models and their memory (Ollama reports no GPU totals or load) ----
+const gbs = (b) => (b / 1e9).toFixed(1) + " GB";
+const shortModel = (n) => n.replace(/^.*\//, "");
+
+async function refreshChatStatus() {
+  const pill = $("#chat-status");
+  try { C.status = await api("GET", "/api/chat/status"); C.statusErr = ""; } catch (e) { C.status = null; C.statusErr = e.message; }
+  if (!C.status) {
+    pill.textContent = "Ollama unreachable";
+    pill.className = "pill chat-pill bad";
+    pill.title = C.statusErr;
+  } else {
+    const L = C.status.loaded || [];
+    const vram = L.reduce((a, m) => a + m.size_vram, 0);
+    const cpu = L.reduce((a, m) => a + Math.max(0, m.size - m.size_vram), 0);
+    pill.textContent = !L.length ? "Ollama · nothing loaded"
+      : `Ollama · ${shortModel(L[0].name)}${L.length > 1 ? ` +${L.length - 1}` : ""} · ${gbs(vram)} VRAM${cpu ? ` · ${gbs(cpu)} on CPU` : ""}`;
+    pill.className = "pill chat-pill ok";
+    pill.title = "Click for details";
+  }
+  // mark loaded models in the picker
+  const loaded = new Set(((C.status && C.status.loaded) || []).map((m) => m.name));
+  for (const o of $("#chat-model").options) {
+    const m = C.models.find((x) => x.name === o.value);
+    if (m) o.textContent = m.name + (modelHas(m, "vision") ? " · sees images" : "") + (loaded.has(m.name) ? " · loaded" : "");
+  }
+}
+
+function openChatStatus() {
+  const st = C.status;
+  const sel = chatModel();
+  const until = (t) => {
+    const s = (new Date(t) - Date.now()) / 1000;
+    return !t || s > 86400 * 365 ? "stays loaded" : s <= 0 ? "unloading" : `unloads in ${fmtSecs(s)}`;
+  };
+  const body = !st ? el("div", { class: "note err" }, C.statusErr || "unreachable") : el("div", {},
+    el("p", { class: "muted" }, `Ollama ${st.version} on the language model server. Models stay in memory for a while after use; loading one that isn't takes a moment (big models longer) before the first answer.`),
+    (st.loaded || []).length ? el("table", { class: "users-table" },
+      el("tr", {}, ["Model", "Size", "Memory", "Context", ""].map((h) => el("th", {}, h))),
+      st.loaded.map((m) => {
+        const gpu = m.size ? (100 * m.size_vram) / m.size : 0;
+        const mem = el("div", { class: "mem", title: `${gpu.toFixed(0)} % on the GPU` }, el("i"), el("i", { class: "cpu" }));
+        mem.children[0].style.width = gpu + "%";
+        mem.children[1].style.width = 100 - gpu + "%";
+        return el("tr", {},
+          el("td", {}, el("div", { class: "u-email" }, m.name)),
+          el("td", { class: "num" }, [m.params, m.quant].filter(Boolean).join(" · ")),
+          el("td", { class: "num" }, `${gbs(m.size_vram)} VRAM` + (m.size > m.size_vram ? ` + ${gbs(m.size - m.size_vram)} CPU` : ""), mem),
+          el("td", { class: "num" }, m.context_length ? m.context_length.toLocaleString() + " tokens" : "–"),
+          el("td", { class: "num" }, until(m.expires_at)));
+      })) : el("p", {}, "No model is loaded right now."),
+    sel && !(st.loaded || []).some((m) => m.name === sel.name)
+      ? el("div", { class: "note warn" }, `${sel.name} (selected) isn't loaded – the next answer waits until it is.`) : null,
+    (st.loaded || []).some((m) => m.size > m.size_vram)
+      ? el("div", { class: "note warn" }, "Part of a model runs on the CPU because it doesn't fit into the GPU – answers are much slower then.") : null,
+    el("p", { class: "muted" }, "Ollama doesn't report the GPU's total memory or its load, so only what its models use is shown."));
+  openModal("Language model server", body, false);
+}
+$("#chat-status").addEventListener("click", async () => { await refreshChatStatus(); openChatStatus(); });
 
 async function initChat() {
   $('.tabs button[data-view="chat"]').hidden = false;
   $("#chat-think").checked = store.get("chatThink", true);
   await Promise.all([loadChatModels(), loadChatList()]);
   fillChatWf();
+  refreshChatStatus();
+  setInterval(() => { if ($("#view-chat").classList.contains("active") && !document.hidden) refreshChatStatus(); }, 10000);
   const last = store.get("chat", "");
   if (last && C.list.some((c) => c.id === last)) await openChat(last); else renderChatLog();
 }
@@ -1025,6 +1088,7 @@ function renderChatList() {
 async function openChat(id) {
   if (C.busy) return;
   try { C.cur = await api("GET", `/api/chats/${id}`); } catch (e) { toast(e.message, true); return; }
+  C.openThink.clear();
   store.set("chat", id);
   if (C.cur.model && C.models.some((m) => m.name === C.cur.model)) $("#chat-model").value = C.cur.model;
   $("#chat-wf").value = "";
@@ -1058,7 +1122,7 @@ async function deleteChat(c) {
 }
 
 function renderChatFiles() {
-  $("#chat-files").replaceChildren(...C.files.map((id) => {
+  $("#chat-files").replaceChildren(...C.files.filter((id) => libItem(id)).map((id) => {
     const im = libItem(id);
     if (!im) return null;
     return el("div", { class: "chat-file", title: im.name }, libVisual(im),
@@ -1084,8 +1148,49 @@ function renderChatLog(scroll) {
     return;
   }
   const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.replaceChildren(...msgs.map((m, i) => msgView(m, i)), C.live ? msgView(C.live, -1) : null);
-  if (scroll || nearBottom) log.scrollTop = log.scrollHeight;
+  const top = log.scrollTop;
+  const nodes = msgs.map((m, i) => msgView(m, i));
+  if (C.live) nodes.push(msgView(C.live, -1));
+  log.replaceChildren(...nodes);
+  log.scrollTop = scroll || nearBottom ? log.scrollHeight : top;
+}
+
+// updateLive refreshes only the answer being written – the rest of the conversation, the scroll position and an
+// opened (or closed) thinking box stay as they are. The view follows new text only while you are at the bottom.
+function updateLive() {
+  const log = $("#chat-log");
+  const box = $(".msg.live", log);
+  if (!box || !C.live) { renderChatLog(); return; }
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const m = C.live;
+  let d = $(".thinking", box);
+  if (m.thinking) {
+    if (!d) { d = thinkingBox(m, "live", true); box.prepend(d); }
+    const t = $(".think-text", d);
+    const follow = t.scrollHeight - t.scrollTop - t.clientHeight < 30;
+    t.textContent = m.thinking;
+    if (follow) t.scrollTop = t.scrollHeight;
+    $("summary", d).textContent = m.content ? "Thought process" : "Thinking…";
+    d.classList.toggle("active", !m.content);
+  }
+  const typing = $(".typing", box);
+  if (typing && (m.thinking || m.content)) typing.remove();
+  if (m.content) {
+    let mdBox = $(".md", box);
+    if (!mdBox) { mdBox = el("div", { class: "md" }); box.append(mdBox); }
+    mdBox.replaceChildren(...md(m.content, true));
+  }
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+// thinkingBox is closed unless the user opened it; that choice survives redraws.
+function thinkingBox(m, key, live) {
+  const d = el("details", { class: "thinking" + (live && !m.content ? " active" : "") },
+    el("summary", {}, live && !m.content ? "Thinking…" : "Thought process"),
+    el("div", { class: "think-text" }, m.thinking));
+  d.open = C.openThink.has(key);
+  d.addEventListener("toggle", () => { if (d.open) C.openThink.add(key); else C.openThink.delete(key); });
+  return d;
 }
 
 function msgView(m, i) {
@@ -1101,10 +1206,7 @@ function msgView(m, i) {
   const live = i === -1;
   const box = el("div", { class: "msg bot" + (live ? " live" : "") });
   if (m.thinking) {
-    const d = el("details", { class: "thinking" }, el("summary", {}, live && !m.content ? "Thinking…" : "Thought process"),
-      el("div", { class: "think-text" }, m.thinking));
-    if (live && !m.content) d.open = true;
-    box.append(d);
+    box.append(thinkingBox(m, live ? "live" : String(i), live));
   } else if (live && !m.content) {
     box.append(el("div", { class: "muted typing" }, "Writing…"));
   }
@@ -1258,7 +1360,7 @@ async function sendChat(retry) {
   }
   renderChatLog(true);
   let frame = 0;
-  const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; renderChatLog(); }); };
+  const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; updateLive(); }); };
   try {
     const res = await fetch(`/api/chats/${C.cur.id}/messages`, {
       method: "POST", signal: C.abort.signal,
@@ -1292,8 +1394,10 @@ async function sendChat(retry) {
   C.busy = false; C.abort = null; C.live = null;
   $("#chat-stop").hidden = true;
   try { C.cur = await api("GET", `/api/chats/${C.cur.id}`); } catch { /* keep local */ }
+  if (C.openThink.delete("live")) C.openThink.add(String(C.cur.messages.length - 1));
+  refreshChatStatus();
   chatHint();
-  renderChatLog(true);
+  renderChatLog();
   loadChatList();
 }
 

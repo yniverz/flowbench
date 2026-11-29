@@ -31,6 +31,10 @@ func fakeOllama(t *testing.T) (*httptest.Server, func() map[string]any) {
 			} else {
 				io.WriteString(w, `{"capabilities":["completion"]}`)
 			}
+		case "/api/version":
+			io.WriteString(w, `{"version":"0.40.16"}`)
+		case "/api/ps":
+			io.WriteString(w, `{"models":[{"name":"seer:9b","size":100,"size_vram":75,"expires_at":"2026-11-29T23:00:00Z","context_length":32768,"details":{"parameter_size":"9.7B","quantization_level":"Q4_K_M"}}]}`)
 		case "/api/chat":
 			var req map[string]any
 			json.NewDecoder(r.Body).Decode(&req)
@@ -72,6 +76,11 @@ func TestChat(t *testing.T) {
 	json.Unmarshal(call(t, h, "GET", "/api/chat/models", "alice@example.com", nil, "").Body.Bytes(), &models)
 	if len(models) != 2 || models[0].Name != "blind:3b" || !models[1].Has("vision") {
 		t.Fatalf("models: %+v", models)
+	}
+	var ost ollama.Status
+	json.Unmarshal(call(t, h, "GET", "/api/chat/status", "alice@example.com", nil, "").Body.Bytes(), &ost)
+	if ost.Version != "0.40.16" || len(ost.Loaded) != 1 || ost.Loaded[0].SizeVRAM != 75 || ost.Loaded[0].Quant != "Q4_K_M" {
+		t.Fatalf("status: %+v", ost)
 	}
 	img := upload(t, h, "alice@example.com", pngBytes(t, color.RGBA{1, 2, 3, 255}))
 

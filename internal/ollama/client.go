@@ -227,3 +227,64 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest, onChunk func(Chunk) 
 	}
 	return errors.New("ollama: the answer ended early")
 }
+
+// Loaded is a model currently held in memory by the Ollama server.
+type Loaded struct {
+	Name          string    `json:"name"`
+	Size          int64     `json:"size"`      // total memory it takes
+	SizeVRAM      int64     `json:"size_vram"` // of that on the GPU; the rest runs on the CPU (much slower)
+	ExpiresAt     time.Time `json:"expires_at"`
+	ContextLength int       `json:"context_length,omitempty"`
+	Params        string    `json:"params,omitempty"`
+	Quant         string    `json:"quant,omitempty"`
+}
+
+// Status is what the server tells about itself. Ollama reports no GPU totals or load, only its own models.
+type Status struct {
+	Version string   `json:"version"`
+	Loaded  []Loaded `json:"loaded"`
+}
+
+// Status returns the server version and the loaded models.
+func (c *Client) Status(ctx context.Context) (Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var st Status
+	res, err := c.do(ctx, http.MethodGet, "/api/version", nil)
+	if err != nil {
+		return st, err
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&v)
+	res.Body.Close()
+	st.Version = v.Version
+	res, err = c.do(ctx, http.MethodGet, "/api/ps", nil)
+	if err != nil {
+		return st, err
+	}
+	defer res.Body.Close()
+	var ps struct {
+		Models []struct {
+			Name          string    `json:"name"`
+			Size          int64     `json:"size"`
+			SizeVRAM      int64     `json:"size_vram"`
+			ExpiresAt     time.Time `json:"expires_at"`
+			ContextLength int       `json:"context_length"`
+			Details       struct {
+				ParameterSize     string `json:"parameter_size"`
+				QuantizationLevel string `json:"quantization_level"`
+			} `json:"details"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&ps); err != nil {
+		return st, err
+	}
+	st.Loaded = []Loaded{}
+	for _, m := range ps.Models {
+		st.Loaded = append(st.Loaded, Loaded{Name: m.Name, Size: m.Size, SizeVRAM: m.SizeVRAM, ExpiresAt: m.ExpiresAt,
+			ContextLength: m.ContextLength, Params: m.Details.ParameterSize, Quant: m.Details.QuantizationLevel})
+	}
+	return st, nil
+}

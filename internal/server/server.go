@@ -100,6 +100,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /files/runs/{id}/{file}", s.runFile)
 
 	mux.HandleFunc("GET /api/chat/models", s.chatModels)
+	mux.HandleFunc("GET /api/chat/status", s.chatStatus)
 	mux.HandleFunc("GET /api/chats", s.listChats)
 	mux.HandleFunc("POST /api/chats", s.createChat)
 	mux.HandleFunc("GET /api/chats/{id}", s.getChat)
