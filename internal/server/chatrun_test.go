@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"image/color"
 	"io"
@@ -136,5 +137,20 @@ func TestResultGoesBackToTheModel(t *testing.T) {
 	h = chatHistory(msgs, u, false)
 	if len(h[len(h)-1].Images) != 0 || !strings.Contains(h[len(h)-1].Content, "not shown to you") {
 		t.Fatalf("no-vision note: %q", h[len(h)-1].Content)
+	}
+}
+
+func TestSystemPromptHasNoExamplePrompt(t *testing.T) {
+	st, _ := store.Open(t.TempDir(), "", "local")
+	st.WriteWorkflow("w", []byte(`{"1": {"class_type": "CLIPTextEncode", "_meta": {"title": "in:prompt"}, "inputs": {"text": "A misty alpine lake at sunrise"}},
+		"2": {"class_type": "EmptyLatentImage", "_meta": {"title": "in:width"}, "inputs": {"width": 1328, "height": 1328, "batch_size": 1}}}`))
+	c, _ := comfy.New("http://127.0.0.1:1")
+	s := New(Config{Title: "t"}, c, st)
+	p := s.chatSystemPrompt(context.Background(), "w", true)
+	if strings.Contains(p, "misty alpine") {
+		t.Fatal("the workflow's example prompt leaked into the system prompt")
+	}
+	if !strings.Contains(p, `default: "1328"`) {
+		t.Fatalf("numeric default missing:\n%s", p)
 	}
 }

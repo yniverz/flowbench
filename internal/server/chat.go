@@ -439,7 +439,8 @@ How to work:
    e.g.
 ` + "```flowbench\n{\"prompt\": \"…\"}\n```" + `
    Use only the field names listed below, valid JSON, numbers as numbers. Fill the creative fields; leave out
-   everything that should keep its current value – technical settings in particular (never seeds or files).
+   everything that should keep the workflow's default – technical settings in particular (never seeds or files).
+   Start from the user's idea only: the workflow's built-in example texts are not shown to you and are not the user's.
    %GENERATE%
 4. After the block, add one or two sentences on the main choices and offer two or three concrete variations. When the
    user asks for changes, write a complete new block.
@@ -501,7 +502,7 @@ lyrics in the language the user wants. Be concise outside the final block.
 	if len(fields) == 0 {
 		b.WriteString("This workflow has no creative fields to fill – explain that to the user.\n")
 	} else {
-		b.WriteString("Creative fields – fill these (name – type – what it sets – current value):\n" + strings.Join(fields, "\n") + "\n")
+		b.WriteString("Creative fields – fill these (name – type – what it sets – workflow default for numbers/choices):\n" + strings.Join(fields, "\n") + "\n")
 	}
 	if len(tech) > 0 {
 		b.WriteString("Technical settings – leave them out of the block (they are tuned for this workflow) unless the user explicitly asks to change one:\n" + strings.Join(tech, "\n") + "\n")
@@ -572,12 +573,14 @@ func describeInput(in workflow.Input) string {
 	if len(targets) > 0 {
 		parts = append(parts, "sets "+strings.Join(targets, ", "))
 	}
-	if in.Default != nil {
+	// defaults only for numbers and choices (sizes, lengths, keys …): a text field's default is the workflow author's
+	// example prompt – shown to the model it gets mistaken for the user's own prompt
+	if in.Default != nil && in.Kind != "textarea" && in.Kind != "text" {
 		v := fmt.Sprint(in.Default)
-		if utf8.RuneCountInString(v) > 400 {
-			v = clip(v, 400)
+		if utf8.RuneCountInString(v) > 100 {
+			v = clip(v, 100)
 		}
-		parts = append(parts, fmt.Sprintf("current: %q", v))
+		parts = append(parts, fmt.Sprintf("default: %q", v))
 	}
 	if in.Tooltip != "" {
 		parts = append(parts, "("+clip(in.Tooltip, 160)+")")
