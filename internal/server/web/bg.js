@@ -82,6 +82,9 @@
   let W, H, dpr, cols, rows, mx = -9999, my = -9999, ease = 0, ripples = [], t0 = performance.now(), raf;
   let last = performance.now();
   let warpX, warpY, flowX, flowY, heat, heatT;   // per-dot noise disturbance + its momentum
+  let vigs;                                      // flowbench: per-dot vignette, computed once per size
+  let busy = 0;                                  // flowbench: how much stroke/ripple motion the last frame had
+  const LEVELS = 48;                             // flowbench: dots are drawn in batches of equal brightness
   let hx = -9999, hy = -9999, phx = -9999, phy = -9999;  // lagging "hand" that does the stroking
   let press = 0, down = false;
 
@@ -94,6 +97,10 @@
     const n = cols * rows;
     warpX = new Float32Array(n); warpY = new Float32Array(n); flowX = new Float32Array(n); flowY = new Float32Array(n);
     heat = new Float32Array(n); heatT = new Float32Array(n);
+    vigs = new Float32Array(n);
+    const ox = (W % C.gap) / 2, oy = (H % C.gap) / 2, cx = W/2, cy = H/2, maxD = Math.hypot(cx, cy);
+    for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++)
+      vigs[i * rows + j] = 1 - Math.pow(Math.hypot(ox + i*C.gap - cx, oy + j*C.gap - cy)/maxD, 1.6) * 0.85;
     if (reduce) draw(performance.now(), 1, 0, 0);
   }
 
@@ -106,14 +113,15 @@
     const t = (now - t0) / 1000;
     ctx.clearRect(0,0,W,H);
     const ox = (W % C.gap) / 2, oy = (H % C.gap) / 2;
-    const cx = W/2, cy = H/2, maxD = Math.hypot(cx, cy);
+    const paths = new Array(LEVELS + 1); // flowbench: one path per brightness level instead of one fill per dot
+    let moving = 0;
     for (let i = 0; i < cols; i++){
       for (let j = 0; j < rows; j++){
         const x = ox + i*C.gap, y = oy + j*C.gap;
-        // vignette: dots fade toward the edges
-        const vig = 1 - Math.pow(Math.hypot(x-cx, y-cy)/maxD, 1.6) * 0.85;
-        let a = C.baseAlpha * baseGain * vig, r = C.base;
         const idx = i * rows + j;
+        // vignette: dots fade toward the edges
+        const vig = vigs[idx];
+        let a = C.baseAlpha * baseGain * vig, r = C.base;
         if (!reduce){
           // stroke: the lagging hand nudges the noise's momentum, not its position directly
           const hd = Math.hypot(x - hx, y - hy);
@@ -141,6 +149,7 @@
           // the glow eases in behind the stroke instead of appearing instantly
           heat[idx] += (heatT[idx] - heat[idx]) * heatIn;
           heatT[idx] *= relax;
+          moving += Math.abs(flowX[idx]) + Math.abs(flowY[idx]) + heatT[idx];
         }
         if (C.noise){
           // sample the noise from "upstream" of the stroke → patches get combed along
@@ -156,14 +165,22 @@
         }
         a *= gain; // flowbench: theme brightness
         if (a < 0.01) continue;
-        ctx.fillStyle = `rgba(${C.rgb},${Math.min(a,1)})`;
-        ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();
+        const lv = Math.min(LEVELS, Math.round(Math.min(a, 1) * LEVELS));
+        if (!lv) continue;
+        const pth = paths[lv] || (paths[lv] = new Path2D());
+        pth.moveTo(x + r, y); pth.arc(x, y, r, 0, 6.2832);
       }
     }
+    for (let lv = 1; lv <= LEVELS; lv++){
+      if (!paths[lv]) continue;
+      ctx.fillStyle = `rgba(${C.rgb},${lv / LEVELS})`;
+      ctx.fill(paths[lv]);
+    }
+    busy = moving + ripples.length;
   }
 
   function loop(now){
-    const s = Math.min(Math.max((now - last) / 16.667, 0.25), 3); last = now;
+    const s = Math.min(Math.max((now - last) / 16.667, 0.25), 16); last = now;
     ease += ((mx > -999 ? 1 : 0) - ease) * 0.08 * s;
     press += ((down ? 1 : 0) - press) * C.pressEase * s;
     ripples = ripples.filter(rp => (rp.r += 9 * s, rp.life -= 0.012 * s, rp.life > 0));
@@ -177,8 +194,16 @@
       phx = hx; phy = hy;
     } else { hx = hy = phx = phy = -9999; }
     draw(now, s, hvx, hvy);
-    raf = requestAnimationFrame(loop);
+    // flowbench: 60 fps only while the cursor is on the background, a stroke or ripple is moving; the slow drift of
+    // the patches alone looks the same at ~12 fps (a fraction of the GPU work), and at ~4 fps without window focus
+    const active = ease > 0.01 || press > 0.01 || busy > 0.5;
+    const wait = active ? 0 : (document.hasFocus() ? 83 : 250);
+    if (wait) { clearTimeout(idleTimer); idleTimer = setTimeout(() => { raf = requestAnimationFrame(loop); }, wait); }
+    else raf = requestAnimationFrame(loop);
   }
+  let idleTimer = 0;
+  // waking up from the slow pace at once when the cursor comes back
+  const wake = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); } };
 
   // flowbench: bare background = the canvas itself or a container marked data-bg (gaps between cards), not its children
   const isBg = (t) => t === cv || (t instanceof Element && t.hasAttribute('data-bg'));
@@ -188,13 +213,14 @@
   // Mouse: hover = dim spotlight, held = bright + strokes the noise.
   // Touch/pen: there is no hover, so touching = held, and lifting the finger ends everything.
   addEventListener('pointermove', e => {
-    if (down || isBg(e.target)){ mx = e.clientX; my = e.clientY; }
+    if (down || isBg(e.target)){ if (mx < -999) wake(); mx = e.clientX; my = e.clientY; }
     else { mx = my = -9999; }   // flowbench: over a panel/card the spotlight fades out
   });
   addEventListener('pointerdown', e => {
     if (!isBg(e.target)) return;   // flowbench: presses inside the UI never stroke
     if (e.pointerType !== 'mouse'){ hx = hy = phx = phy = -9999; }  // new touch: don't glide from the last spot
     mx = e.clientX; my = e.clientY; down = true;
+    wake();
   });
   // flowbench: a press on bare background is for the dots – don't start a text selection there (it would highlight
   // texts like "No runs yet" while dragging). Still take focus away from a field, as a normal click would.
@@ -211,15 +237,27 @@
   addEventListener('pointercancel', release);
   document.addEventListener('pointerleave', () => { mx = my = -9999; down = false; });
   addEventListener('blur', () => { down = false; });
-  window.ripple = (x, y) => { if (!reduce) ripples.push({x, y, r: 0, life: 1}); };
+  window.ripple = (x, y) => { if (!reduce) { ripples.push({x, y, r: 0, life: 1}); wake(); } };
   document.addEventListener('visibilitychange', () => {
     if (reduce) return;
-    if (document.hidden) cancelAnimationFrame(raf); else { last = performance.now(); raf = requestAnimationFrame(loop); }
+    if (document.hidden) { cancelAnimationFrame(raf); clearTimeout(idleTimer); idleTimer = 0; }
+    else { last = performance.now(); raf = requestAnimationFrame(loop); }
   });
   // flowbench: follow the system theme
   matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { readTheme(); if (reduce) draw(performance.now(), 1, 0, 0); });
   resize();
   if (!reduce) raf = requestAnimationFrame(loop);
+  // flowbench: ?bgstats exposes a benchmark – ms per frame of drawing, measured without the browser's frame pacing
+  if (location.search.includes('bgstats')) {
+    window.__bgFrames = 0;
+    const orig = draw;
+    draw = (...a) => { window.__bgFrames++; return orig(...a); };
+    window.__bgBench = (n = 60) => {
+      const t = performance.now();
+      for (let i = 0; i < n; i++) draw(t + i * 16.7, 1, 0, 0);
+      return { msPerFrame: +((performance.now() - t) / n).toFixed(2), dots: cols * rows, canvas: cv.width + '×' + cv.height };
+    };
+  }
 })();
 
 /* ---------- Ripple wiring ----------
