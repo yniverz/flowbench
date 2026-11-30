@@ -180,6 +180,8 @@
   }
 
   function loop(now){
+    // flowbench: never more than 30 fps, also on 60/120 Hz displays (the browser calls us at the display's rate)
+    if (now - last < 32) { raf = requestAnimationFrame(loop); return; }
     const s = Math.min(Math.max((now - last) / 16.667, 0.25), 16); last = now;
     ease += ((mx > -999 ? 1 : 0) - ease) * 0.08 * s;
     press += ((down ? 1 : 0) - press) * C.pressEase * s;
@@ -194,7 +196,7 @@
       phx = hx; phy = hy;
     } else { hx = hy = phx = phy = -9999; }
     draw(now, s, hvx, hvy);
-    // flowbench: 60 fps only while the cursor is on the background, a stroke or ripple is moving; the slow drift of
+    // flowbench: up to 30 fps only while the cursor is on the background, a stroke or ripple is moving; the slow drift of
     // the patches alone looks the same at ~12 fps (a fraction of the GPU work), and at ~4 fps without window focus
     const active = ease > 0.01 || press > 0.01 || busy > 0.5;
     const wait = active ? 0 : (document.hasFocus() ? 83 : 250);
