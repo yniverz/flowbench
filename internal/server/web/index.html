@@ -7,11 +7,11 @@
 <title>{{TITLE}}</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/style.css?v={{VERSION}}">
-<script src="/static/bg.js?v={{VERSION}}" defer></script>
+<script src="/static/stipple-bg.js?v={{VERSION}}" defer></script>
 <script src="/static/app.js?v={{VERSION}}" defer></script>
 </head>
 <body>
-<canvas id="dots" aria-hidden="true"></canvas>
+<canvas id="stipple-bg" data-manual aria-hidden="true"></canvas>
 
 <header class="top">
   <div class="brand"><img src="/static/icon.svg" alt="" width="20" height="20"><span>{{TITLE}}</span></div>
@@ -29,7 +29,7 @@
   </div>
 </header>
 
-<!-- data-bg marks bare background: pressing and dragging there strokes the dot grid (bg.js) -->
+<!-- data-bg marks bare background: pressing and dragging there strokes the dot grid (stipple-bg.js; on touch: hold first) -->
 <main data-bg>
   <section id="view-generate" class="view active" data-bg>
     <aside class="panel">

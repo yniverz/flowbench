@@ -20,7 +20,7 @@
   --shadow: 0 0 0 1px rgba(0,0,0,.4), 0 30px 80px -20px rgba(0,0,0,.8);
   --shadow-sm: 0 0 0 1px rgba(0,0,0,.35), 0 12px 32px -12px rgba(0,0,0,.7);
   --scrim: rgba(4,5,6,.62);
-  /* read by bg.js */
+  /* read by stipple-bg.js */
   --dot-rgb: 235,236,240;
   --dot-gain: 1;
   --dot-base: 1;
@@ -70,9 +70,10 @@ code { font: 12.5px var(--mono); background: var(--fill-hi); padding: 1px 5px; b
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
 [hidden] { display: none !important; }
 
-/* background: NetBird Control Center style dot grid (bg.js). touch-action:none so a finger drag strokes it */
-canvas#dots {
-  position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 0; touch-action: none;
+/* background: the dot grid of the Stipple design system (stipple-bg.js, taken over unchanged – update by copying the file).
+   A finger drag scrolls the page; press and hold, then drag, strokes the dots. */
+canvas#stipple-bg {
+  position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 0; touch-action: manipulation;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
 }
 .top, main, #toasts { position: relative; z-index: 1; }
@@ -91,6 +92,14 @@ button {
 button:hover:not(:disabled) { background: var(--fill-hi); border-color: var(--line-hi); }
 button:active:not(:disabled) { transform: scale(.99); }
 button:disabled { opacity: .4; cursor: default; }
+/* busy (Stipple "send once"): the label gives way to a spinner while the action runs */
+button[aria-busy="true"] { position: relative; color: transparent; pointer-events: none; transition: none; }
+button[aria-busy="true"] > * { visibility: hidden; }
+button[aria-busy="true"]::after { content: ""; position: absolute; inset: 0; margin: auto; width: 16px; height: 16px; border-radius: 50%;
+  border: 2px solid var(--muted); border-left-color: transparent; animation: spin .7s linear infinite; }
+button.primary[aria-busy="true"]::after { border-color: var(--primary-text); border-left-color: transparent; }
+button[aria-busy="true"]:disabled { opacity: 1; }
+@keyframes spin { to { transform: rotate(360deg); } }
 button.primary {
   background: var(--primary-bg); color: var(--primary-text); border-color: transparent; font-weight: 600; padding: 10px 20px;
 }
@@ -416,13 +425,14 @@ main { flex: 1; min-height: 0; }
 .note-card p { margin: 0; font-size: 13px; }
 
 /* ---------- dialogs ---------- */
-dialog { border-radius: 18px; padding: 0; color: var(--text); box-shadow: var(--shadow); max-width: min(1200px, 96vw); max-height: 94vh;
+dialog { border-radius: 18px; padding: 0; color: var(--text); box-shadow: var(--shadow); max-width: min(1200px, 96vw);
+  max-height: 94vh; max-height: min(94vh, 94dvh);   /* dvh: the visible height on phones with browser bars */
   width: 100%; background: var(--card); }
 dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 .m-head { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line);
   position: sticky; top: 0; z-index: 1; background: var(--card); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
 .m-head h2 { font-size: 15px; font-weight: 600; letter-spacing: -.01em; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.m-body { padding: 18px; overflow: auto; max-height: calc(94vh - 58px); }
+.m-body { padding: 18px; overflow: auto; max-height: calc(94vh - 58px); max-height: calc(min(94vh, 94dvh) - 58px); }
 .m-body h4 { margin: 18px 0 6px; font-size: 12px; font-weight: 500; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .m-body textarea { margin-top: 12px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 20px; }
@@ -483,6 +493,7 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); -webkit
   .status button { white-space: nowrap; flex: none; }
 }
 @media (prefers-reduced-motion: reduce) {
+  button[aria-busy="true"]::after { animation: none; border-left-color: var(--muted); opacity: .6; }
   .pill.ok::before { animation: none; }
   .bar > i { transition: none; }
 }

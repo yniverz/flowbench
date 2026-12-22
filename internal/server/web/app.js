@@ -1,6 +1,9 @@
 "use strict";
 // flowbench web UI – vanilla JS, no build step.
 
+// ---------- background (stipple-bg.js) ----------
+Stipple.init(document.getElementById("stipple-bg"), { rippleSelector: 'button, a.linkbtn, .thumb, .slot' });
+
 // ---------- helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -10,7 +13,8 @@ function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    if (k === "onclick" && tag === "button") onPress(e, v);
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k === "class") e.className = v;
     else if (k === "dataset") Object.assign(e.dataset, v);
     else if (k === "value") e.value = v;
@@ -22,6 +26,21 @@ function el(tag, attrs, ...children) {
     e.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   return e;
+}
+
+// onPress runs an async action once: further clicks on the button are dropped until it is done, and a spinner shows
+// when it takes longer than a moment (Stipple rule "send once").
+const pressed = new WeakSet();
+function onPress(btn, fn) {
+  btn.addEventListener("click", (e) => {
+    if (pressed.has(btn)) return;
+    const p = fn.call(btn, e);
+    if (!p || typeof p.then !== "function") return;
+    pressed.add(btn);
+    const t = setTimeout(() => btn.setAttribute("aria-busy", "true"), 200);
+    const done = () => { clearTimeout(t); pressed.delete(btn); btn.removeAttribute("aria-busy"); };
+    p.then(done, (err) => { done(); console.error(err); });
+  });
 }
 
 async function api(method, path, body) {
@@ -189,7 +208,7 @@ async function refreshStatus() {
     pill.className = "pill bad";
   }
 }
-$("#btn-interrupt").addEventListener("click", async () => {
+onPress($("#btn-interrupt"), async () => {
   try { await api("POST", "/api/interrupt"); toast("Stopping the current image…"); } catch (e) { toast(e.message, true); }
 });
 
@@ -515,7 +534,7 @@ $("#filter-wf").addEventListener("change", () => { store.set("filterWf", $("#fil
 $("#filter-star").addEventListener("change", renderGallery);
 $("#btn-clear-sel").addEventListener("click", () => { S.sel.clear(); renderGallery(); });
 $("#btn-sel-all").addEventListener("click", () => { visibleRuns().forEach((r) => S.sel.add(r.id)); renderGallery(); });
-$("#btn-delete-sel").addEventListener("click", async () => {
+onPress($("#btn-delete-sel"), async () => {
   const ids = [...S.sel].filter((id) => S.runs.has(id));
   if (!ids.length) return;
   const active = ids.filter((id) => ["queued", "running"].includes(S.runs.get(id).status)).length;
@@ -872,13 +891,13 @@ function dropZone(zone, onFiles) {
 }
 dropZone($("#lib-drop"), (files) => uploadImages(files.filter((f) => fileMatches(f, "image") || fileMatches(f, "audio")), $("#lib-set").value.trim(), "library"));
 $("#lib-file").addEventListener("change", (e) => { uploadImages([...e.target.files], $("#lib-set").value.trim(), "library"); e.target.value = ""; });
-$("#lib-delete").addEventListener("click", async () => {
+onPress($("#lib-delete"), async () => {
   const ids = [...S.libSel];
   if (!confirm(`Delete ${ids.length} file(s) from the library? Runs that used them keep their results.`)) return;
   for (const id of ids) { try { await api("DELETE", `/api/library/${id}`); } catch (e) { toast(e.message, true); } }
   S.libSel.clear(); await loadLibrary(); renderLibrary();
 });
-$("#lib-move").addEventListener("click", async () => {
+onPress($("#lib-move"), async () => {
   const set = prompt("Move to which set? (empty = no set)", S.libSet && S.libSet !== "\u0000" ? S.libSet : "");
   if (set === null) return;
   for (const id of S.libSel) { try { await api("PATCH", `/api/library/${id}`, { set: set.trim() }); } catch (e) { toast(e.message, true); } }
@@ -970,7 +989,7 @@ $("#wf-paste").addEventListener("click", () => {
       closeModal(); await importWorkflows(fd);
     } }, "Import"))), false);
 });
-$("#wf-refresh").addEventListener("click", async () => { await loadWorkflows(true); toast("Node types reloaded from ComfyUI"); });
+onPress($("#wf-refresh"), async () => { await loadWorkflows(true); toast("Node types reloaded from ComfyUI"); });
 
 async function renameWf(name) {
   const n = prompt("New name", name);
@@ -1101,7 +1120,7 @@ function openChatStatus() {
     el("p", { class: "muted" }, "Ollama doesn't report the GPU's total memory or its load, so only what its models use is shown."));
   openModal("Language model server", body, false);
 }
-$("#chat-status").addEventListener("click", async () => { await refreshChatStatus(); openChatStatus(); });
+onPress($("#chat-status"), async () => { await refreshChatStatus(); openChatStatus(); });
 
 async function initChat() {
   $('.tabs button[data-view="chat"]').hidden = false;
