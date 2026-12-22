@@ -104,7 +104,7 @@ installing models or custom nodes.
 | `FLOWBENCH_USER_HEADER` | – | header with the signed-in user's identity, e.g. `X-NetBird-User` (enables users) |
 | `FLOWBENCH_ADMINS` | – | comma-separated identities that are always admins |
 | `FLOWBENCH_OLLAMA_MODEL` | – | default model for the Assist tab (a model picked in the browser wins); empty = the largest model that can see images |
-| `FLOWBENCH_OLLAMA_URL` | – | Ollama server for the prompt assistant, e.g. `http://127.0.0.1:11434`; empty = no Assist tab. Models with vision see attached images, models with thinking can reason first |
+| `FLOWBENCH_OLLAMA_URL` | – | Ollama server for the prompt assistant, e.g. `http://127.0.0.1:11434`, or several separated by commas (their models form one list; a server that is off is left out); empty = no Assist tab. Models with vision see attached images, models with thinking can reason first |
 
 ### Data layout
 

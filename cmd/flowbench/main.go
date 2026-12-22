@@ -40,7 +40,7 @@ Environment:
   FLOWBENCH_USER_HEADER  header with the signed-in user's identity from the auth proxy, e.g. X-NetBird-User
                          (enables users; needs FLOWBENCH_PROXY_KEY)
   FLOWBENCH_ADMINS       comma-separated identities that are always admins (the first one gets old data)
-  FLOWBENCH_OLLAMA_URL   Ollama server for the prompt chat, e.g. http://127.0.0.1:11434 (empty = no Assist tab)
+  FLOWBENCH_OLLAMA_URL   Ollama server for the prompt chat, e.g. http://127.0.0.1:11434, several comma-separated (empty = no Assist tab)
   FLOWBENCH_OLLAMA_MODEL default model for Assist (empty = the largest model that can see images)
 
 See https://github.com/yniverz/flowbench`
